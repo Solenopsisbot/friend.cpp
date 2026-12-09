@@ -158,6 +158,23 @@ private:
     std::vector<ggml_tensor *> masks;
 };
 
+// friend.cpp: per-sequence steering row ids (see llama_seq_cvec in llama-adapter.h).
+// ids[i] picks the steering column for ubatch token i: 0 (unsteered) or seq + 1 when the
+// token's position is at or past that sequence's `from`. ids_out holds the same ids for
+// the output rows only, for the last layer where most archs have already dropped the
+// non-output rows (inp_out_ids); it aliases ids when every row is an output.
+class llm_graph_input_seq_cvec final : public llm_graph_input_i {
+public:
+    llm_graph_input_seq_cvec(const llama_seq_cvec * sc, int64_t n_tokens, int64_t n_outputs, ggml_context * ctx);
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * ids     = nullptr; // I32 [n_tokens]
+    ggml_tensor * ids_out = nullptr; // I32 [n_outputs]
+private:
+    const llama_seq_cvec * sc;
+};
+
 // dspark GIDD log-SNR conditioning (LogSnrEmbed): the sinusoidal feature matrix
 // fed into log_snr_fc1/fc2. Carries no external staged state, because the
 // per-position log-SNR pattern (each block's anchor at max_log_snr, mask
@@ -897,6 +914,9 @@ struct llm_graph_params {
     // friend.cpp: heads selectable per row via ubatch.head_id (0e7a93915 head batching)
     const std::vector<const llama_adapter_head *> * head_pool = nullptr;
 
+    // friend.cpp: per-sequence steering tables; nullptr until the context's first binding
+    const llama_seq_cvec * seq_cvec = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1017,6 +1037,7 @@ struct llm_graph_params {
             head_epoch == other.head_epoch &&
             adapter_head == other.adapter_head &&
             head_pool == other.head_pool &&
+            seq_cvec == other.seq_cvec &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1149,6 +1170,8 @@ struct llm_graph_context {
     const llama_adapter_head * adapter_head;
     const std::vector<const llama_adapter_head *> * head_pool;
     class llm_graph_input_head_masks * head_masks = nullptr;
+    const llama_seq_cvec * seq_cvec = nullptr;                // friend.cpp
+    class llm_graph_input_seq_cvec * seq_cvec_ids = nullptr;   // friend.cpp
 
     const int64_t n_embd;
     const int64_t n_layer;

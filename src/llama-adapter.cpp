@@ -136,6 +136,109 @@ bool llama_adapter_cvec::apply(
     return true;
 }
 
+// friend.cpp: per-sequence steering, see llama_seq_cvec in llama-adapter.h
+
+ggml_tensor * llama_seq_cvec::tensor_for(int il) const {
+    if (!on || il < 1 || (size_t) il >= tensors.size()) {
+        return nullptr;
+    }
+    return tensors[il];
+}
+
+int32_t llama_seq_cvec::row_for(llama_seq_id seq, llama_pos pos) const {
+    if (seq < 0 || (size_t) seq >= bound.size() || !bound[seq] || pos < from[seq]) {
+        return 0;
+    }
+    return seq + 1;
+}
+
+bool llama_seq_cvec::init(const llama_model & model, uint32_t n_seq_max) {
+    const auto & hparams = model.hparams;
+    n_cols = (int32_t) n_seq_max + 1;
+
+    // one ggml context per buffer type, like llama_adapter_cvec::init: each layer's
+    // table lives on the same device as that layer's weights, so the add stays local
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it != ctx_map.end()) {
+            return it->second;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ hparams.n_layer()*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) {
+            return nullptr;
+        }
+        ctx_map[buft] = ctx;
+        ctxs.emplace_back(ctx);
+        return ctx;
+    };
+
+    tensors.assign(1, nullptr); // never a table for layer 0
+    for (size_t il = 1; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for per-sequence steering\n", __func__);
+            return false;
+        }
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, n_cols);
+        ggml_format_name(t, "seq_cvec-%zu", il);
+        tensors.push_back(t);
+    }
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for per-sequence steering\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0); // column 0 (and every unbound column) stays zero
+        bufs.emplace_back(buf);
+    }
+    bound.assign(n_seq_max, 0);
+    from.assign(n_seq_max, 0);
+    return true;
+}
+
+bool llama_seq_cvec::set(const llama_model & model, uint32_t n_seq_max, llama_seq_id seq,
+                         const float * data, size_t len, int32_t n_embd, llama_pos pos_from) {
+    if (seq < 0 || (uint32_t) seq >= n_seq_max) {
+        LLAMA_LOG_ERROR("%s: seq_id %d out of range (n_seq_max = %u)\n", __func__, seq, n_seq_max);
+        return false;
+    }
+    if (data == nullptr) {
+        if ((size_t) seq < bound.size()) {
+            bound[seq] = 0; // the column keeps stale values, but row_for never selects it
+        }
+        return true;
+    }
+    if (n_embd != (int32_t) model.hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: steering n_embd does not match model\n", __func__);
+        return false;
+    }
+    if (tensors.empty() && !init(model, n_seq_max)) {
+        tensors.clear();
+        ctxs.clear();
+        bufs.clear();
+        return false;
+    }
+    const size_t col_bytes = (size_t) n_embd * sizeof(float);
+    const std::vector<float> zeros(n_embd, 0.0f);
+    for (size_t il = 1; il < tensors.size(); il++) {
+        const size_t off = (size_t) n_embd * (il - 1); // the data has no layer 0, like a cvec
+        // a shorter buffer must not leave an earlier binding's values in this column
+        const float * src = off + n_embd <= len ? data + off : zeros.data();
+        ggml_backend_tensor_set(tensors[il], src, (size_t) (seq + 1) * col_bytes, col_bytes);
+    }
+    bound[seq] = 1;
+    from[seq]  = pos_from;
+    on = true;
+    return true;
+}
+
 // lora
 
 llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {

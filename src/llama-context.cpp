@@ -186,6 +186,7 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    seq_cvec(std::make_unique<llama_seq_cvec>()),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -1720,6 +1721,26 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// friend.cpp: rebinding only rewrites table columns, so unlike set_adapter_cvec this
+// does not force a scheduler re-reserve -- except the first time, when the lookup
+// starts appearing in graphs (llama_seq_cvec::on is sticky).
+bool llama_context::set_seq_cvec(
+            llama_seq_id   seq_id,
+            const float  * data,
+                 size_t    len,
+                int32_t    n_embd,
+              llama_pos    pos_from) {
+    // the previous graph may still be reading the tables on an async backend
+    synchronize();
+
+    const bool was_on = seq_cvec->on;
+    const bool res = seq_cvec->set(model, cparams.n_seq_max, seq_id, data, len, n_embd, pos_from);
+    if (seq_cvec->on != was_on) {
+        sched_need_reserve = true;
+    }
+    return res;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2980,6 +3001,7 @@ llm_graph_params llama_context::graph_params(
         /*.head_epoch  =*/ model.head_epoch,
         /*.adapter_head=*/ adapter_head,
         /*.head_pool   =*/ &head_pool,
+        /*.seq_cvec    =*/ seq_cvec->on ? seq_cvec.get() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4742,6 +4764,16 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_seq_cvec(
+        llama_context * ctx,
+         llama_seq_id   seq_id,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd,
+            llama_pos   pos_from) {
+    return ctx && ctx->set_seq_cvec(seq_id, data, len, n_embd, pos_from) ? 0 : -1;
 }
 
 //

@@ -158,6 +158,14 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    // friend.cpp: per-sequence steering (llama_seq_cvec), see llama_set_seq_cvec
+    bool set_seq_cvec(
+            llama_seq_id   seq_id,
+            const float  * data,
+                 size_t    len,
+                int32_t    n_embd,
+              llama_pos    pos_from);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -329,6 +337,7 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    std::unique_ptr<llama_seq_cvec> seq_cvec; // friend.cpp: per-sequence steering
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
