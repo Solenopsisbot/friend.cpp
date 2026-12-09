@@ -1330,6 +1330,16 @@ typedef struct {
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
+    int32_t ne00;
+    int32_t nrows;
+    float   scale0;
+    float   scale1;
+    float   clamp_min;
+    float   clamp_max;
+    float   scale2;
+} ggml_metal_kargs_amax_scale_f16;
+
+typedef struct {
     int32_t nrows;
     int32_t n_blk; // sign rows per activation row (K / N); 0 = no sign flip fused in
 } ggml_metal_kargs_fwht;

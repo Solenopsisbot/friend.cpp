@@ -388,13 +388,13 @@ CXXFLAGS += -DGGML_USE_METAL
 LDFLAGS  += -framework Foundation -framework Metal -framework MetalKit -framework MetalPerformanceShaders
 OBJS     += ggml-metal.o ggml-metal-device.o ggml-metal-device-m.o ggml-metal-context-m.o ggml-metal-common.o ggml-metal-ops.o ggml-metal-tuning.o ggml-metal-fusion.o
 
-ggml-metal-common.o: ggml/src/ggml-metal/ggml-metal-common.cpp ggml/src/ggml-metal/ggml-metal-common.h
+ggml-metal-common.o: ggml/src/ggml-metal/ggml-metal-common.cpp ggml/src/ggml-metal/ggml-metal-common.h ggml/src/ggml-metal/ggml-metal-fusion.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # friend.cpp: the host side shares kernel-parameter macros and kargs structs with the shaders
 # through ggml-metal-impl.h; without it as a dependency, editing it rebuilt the shader copy but
 # left stale dispatch geometry in these objects.
-METAL_HOST_DEPS = ggml/src/ggml-metal/ggml-metal-impl.h ggml/src/ggml-metal/ggml-metal-device.h ggml/src/ggml-metal/ggml-metal-ops.h
+METAL_HOST_DEPS = ggml/src/ggml-metal/ggml-metal-impl.h ggml/src/ggml-metal/ggml-metal-device.h ggml/src/ggml-metal/ggml-metal-ops.h ggml/src/ggml-metal/ggml-metal-fusion.h
 
 ggml-metal-ops.o: ggml/src/ggml-metal/ggml-metal-ops.cpp $(METAL_HOST_DEPS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

@@ -369,8 +369,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             int n_fuse = 1;
             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
             if (fusion) {
-                // fused kernels write to the last node of the group, not necessarily to the first node's dst
-                is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + n_fuse - 1));
+                // fused kernels may read external inputs or write outputs on any node in the group
+                for (int j = 1; j < n_fuse && is_concurrent; ++j) {
+                    is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j));
+                }
             }
         }
 
@@ -979,6 +981,20 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (ctx->use_fusion() && op->op == GGML_OP_UNARY) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion) {
+            const ggml_metal_fusion_id fid = ggml_metal_fusion_get_id(fusion);
+            if (fid == GGML_METAL_FUSION_TOPK_MOE) {
+                return ggml_metal_op_topk_moe(ctx, idx);
+            }
+            if (fid == GGML_METAL_FUSION_AMAX_SCALE_F16) {
+                return ggml_metal_op_amax_scale_f16(ctx, idx);
+            }
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -7455,9 +7471,14 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    ggml_tensor * softmax  = ctx->node(idx);
-    ggml_tensor * logits   = softmax->src[0];
-    ggml_tensor * get_rows = ctx->node(idx + 2);
+    ggml_tensor * gate = ctx->node(idx);
+    const bool is_sigmoid = gate->op == GGML_OP_UNARY;
+    const bool with_bias  = ctx->node(idx + 1)->op == GGML_OP_ADD;
+    const int  bias_off   = with_bias ? 1 : 0;
+
+    ggml_tensor * logits   = gate->src[0];
+    ggml_tensor * bias     = with_bias ? ctx->node(idx + 1)->src[1] : nullptr;
+    ggml_tensor * get_rows = ctx->node(idx + 2 + bias_off);
     ggml_tensor * ids      = get_rows->src[1];
     ggml_tensor * weights  = ctx->node(idx + n_fuse - 1);
 
@@ -7465,12 +7486,13 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     const int64_t n_tokens      = logits->ne[1];
     const int64_t n_expert_used = ids->ne[0];
 
-    const bool with_norm  = n_fuse >= 6;
-    const bool with_scale = n_fuse == 4 || n_fuse == 7;
+    const int  n_base     = 3 + bias_off;
+    const bool with_norm  = n_fuse >= n_base + 3;
+    const bool with_scale = n_fuse == n_base + 1 || n_fuse == n_base + 4;
 
     float clamp = -INFINITY;
     if (with_norm) {
-        ggml_tensor * clamp_node = ctx->node(idx + 4);
+        ggml_tensor * clamp_node = ctx->node(idx + 4 + bias_off);
         clamp = ggml_get_op_params_f32(clamp_node, 0);
     }
 
@@ -7480,28 +7502,33 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         scale = ggml_get_op_params_f32(scale_node, 0);
     }
 
-    ggml_metal_kargs_topk_moe args = {
-        /*.ne01      =*/ (int32_t) n_tokens,
-        /*.nb01      =*/ logits->nb[1],
-        /*.nb1_ids   =*/ ids->nb[1],
-        /*.clamp =*/ clamp,
-        /*.scale =*/ scale,
-    };
+    if (n_tokens > 0) {
+        ggml_metal_kargs_topk_moe args = {
+            /*.ne01      =*/ (int32_t) n_tokens,
+            /*.nb01      =*/ logits->nb[1],
+            /*.nb1_ids   =*/ ids->nb[1],
+            /*.clamp     =*/ clamp,
+            /*.scale     =*/ scale,
+        };
 
-    auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used, with_norm);
+        auto pipeline = ggml_metal_library_get_pipeline_topk_moe(
+                lib, (int32_t) n_expert, (int32_t) n_expert_used, with_norm, is_sigmoid, with_bias);
 
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(logits),  1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     3);
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(logits),  1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(with_bias ? bias : logits), 4);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+    }
 
     ctx->count_fusions(fusion);
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: SOFT_MAX + ARGSORT + GET_ROWS\n", __func__);
+        GGML_LOG_DEBUG("%s: fuse: TOPK_MOE (sigmoid=%d bias=%d norm=%d scale=%d)\n",
+                __func__, is_sigmoid ? 1 : 0, with_bias ? 1 : 0, with_norm ? 1 : 0, with_scale ? 1 : 0);
     }
 
     return n_fuse;
@@ -7517,33 +7544,101 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    ggml_tensor * mul     = ctx->node(idx);
-    ggml_tensor * experts = mul->src[0];
-    ggml_tensor * weights = mul->src[1];
+    ggml_tensor * mul0 = ctx->node(idx);
+    const bool with_scale_s = n_fuse >= 3 && ctx->node(idx + 1)->op == GGML_OP_MUL;
+    ggml_tensor * mul_w   = with_scale_s ? ctx->node(idx + 1) : mul0;
+    ggml_tensor * experts = mul0->src[0];
+    ggml_tensor * scale_s = with_scale_s ? mul0->src[1] : nullptr;
+    ggml_tensor * weights = mul_w->src[1];
     ggml_tensor * dst     = ctx->node(idx + n_fuse - 1);
 
-    ggml_metal_kargs_moe_reduce args = {
-        /*.ne00 =*/ (int32_t) experts->ne[0],
-        /*.ne02 =*/ (int32_t) experts->ne[2],
-    };
+    if (experts->ne[2] > 0) {
+        ggml_metal_kargs_moe_reduce args = {
+            /*.ne00 =*/ (int32_t) experts->ne[0],
+            /*.ne02 =*/ (int32_t) experts->ne[2],
+        };
 
-    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1]);
+        auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1], with_scale_s);
 
-    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-    const int n_col_tiles = (args.ne00 + nth - 1) / nth;
+        const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        const int n_col_tiles = (args.ne00 + nth - 1) / nth;
 
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     3);
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(with_scale_s ? scale_s : weights), 4);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
+    }
 
     ctx->count_fusions(fusion);
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: MOE_REDUCE\n", __func__);
+        GGML_LOG_DEBUG("%s: fuse: MOE_REDUCE (scale=%d)\n", __func__, with_scale_s ? 1 : 0);
+    }
+
+    return n_fuse;
+}
+
+int ggml_metal_op_amax_scale_f16(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_AMAX_SCALE_F16) {
+        return 1;
+    }
+
+    ggml_tensor * ab  = ctx->node(idx + 0);
+    ggml_tensor * sc0 = ctx->node(idx + 2);
+    ggml_tensor * sc1 = ctx->node(idx + 4);
+    ggml_tensor * clp = ctx->node(idx + 6);
+    ggml_tensor * sc2 = ctx->node(idx + 7);
+    ggml_tensor * ex  = ctx->node(idx + 8);
+    ggml_tensor * dv  = ctx->node(idx + 9);
+    ggml_tensor * cur = ab->src[0];
+
+    const int64_t ne00  = cur->ne[0];
+    const int64_t nrows = ggml_nrows(cur);
+
+    if (nrows > 0) {
+        ggml_metal_kargs_amax_scale_f16 args = {
+            /*.ne00      =*/ (int32_t) ne00,
+            /*.nrows     =*/ (int32_t) nrows,
+            /*.scale0    =*/ ggml_get_op_params_f32(sc0, 0),
+            /*.scale1    =*/ ggml_get_op_params_f32(sc1, 0),
+            /*.clamp_min =*/ ggml_get_op_params_f32(clp, 0),
+            /*.clamp_max =*/ ggml_get_op_params_f32(clp, 1),
+            /*.scale2    =*/ ggml_get_op_params_f32(sc2, 0),
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_amax_scale_f16(lib);
+
+        const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+        int nth = 128;
+        if (ne00 <= 32) {
+            nth = 32;
+        } else if (ne00 <= 64) {
+            nth = 64;
+        }
+        nth = std::min(nth, max_th);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ex),  2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dv),  3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) nrows, 1, 1, nth, 1, 1);
+    }
+
+    ctx->count_fusions(fusion);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: AMAX_SCALE_F16\n", __func__);
     }
 
     return n_fuse;
