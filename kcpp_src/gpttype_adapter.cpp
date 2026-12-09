@@ -6656,19 +6656,44 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
         // friend.cpp: media placeholder ids are not unique per image, so a media request's KV
         // is never offered for prefix reuse
         bool keep_ok = reason != stop_reason::ERROR_ENCOUNTERED && !req.has_media() && pmax >= 0 && (size_t) pmax + 1 == req.kv_tokens.size();
+        bool truncated = false;
         if(keep_ok && req.kv_tokens.size() > req.scope.limit)
         {
             // friend.cpp: steer_from -- only the unsteered prefix may outlive the request
             keep_ok = llama_memory_seq_rm(llama_get_memory(batch_context()), req.slot, (llama_pos) req.scope.limit, -1);
-            if(keep_ok) req.kv_tokens.resize(req.scope.limit);
+            if(keep_ok)
+            {
+                req.kv_tokens.resize(req.scope.limit);
+                truncated = true;
+            }
         }
         if(keep_ok)
         {
             keep.valid = true;
             keep.tokens = req.kv_tokens;
             keep.blocks.rebuild(keep.tokens);
-            keep.physical_blocks = std::move(req.physical_blocks);
             keep.kv_key = req.scope.key;
+            if(!truncated && req.physical_blocks.size() == keep.blocks.hashes.size())
+            {
+                keep.physical_blocks = std::move(req.physical_blocks);
+            }
+            else
+            {
+                // Release stale/truncated tail pages and match retained pages to keep.blocks
+                batch_release_pages_locked(req.physical_blocks);
+                req.kv_blocks = keep.blocks;
+                if(batch_assign_pages_locked(req))
+                {
+                    keep.physical_blocks = std::move(req.physical_blocks);
+                }
+                else
+                {
+                    keep_ok = false;
+                }
+            }
+        }
+        if(keep_ok)
+        {
             keep.retained_at = batch_round_for();
             // the steered tail kept this prefix out of the prefill-time snapshot
             if(req.capture_at_finish && friend_cache_on && keep.tokens.size() >= friend_cache::global().min_tokens())
@@ -6683,7 +6708,10 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
             llama_memory_seq_rm(llama_get_memory(batch_context()), req.slot, -1, -1);
         }
     }
-    if(req.slot < 0) batch_release_pages_locked(req.physical_blocks);
+    else
+    {
+        batch_release_pages_locked(req.physical_blocks);
+    }
     batch_release_paused_bytes_locked(req);
     req.slot = -1;
     const int processed_token_count = std::max(0, req.prompt_token_count - req.reused_prompt_token_count);
@@ -7229,7 +7257,16 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
     else if(best > 0 && m.e && friend_cache::global().load(m.e, cached))
     {
         llama_memory_seq_rm(mem, slot, -1, -1);
-        if(llama_state_seq_set_data(batch_context(), cached.state->data(), cached.state->size(), slot) != 0 &&
+        batch_release_retained_pages_locked(own);
+        own = BatchRetainedSlot();
+        size_t restored_bytes = llama_state_seq_set_data(batch_context(), cached.state->data(), cached.state->size(), slot);
+        if(restored_bytes == 0)
+        {
+            // friend.cpp: retained idle slots may hold KV cells needed for the snapshot restore
+            batch_release_retained_locked(false);
+            restored_bytes = llama_state_seq_set_data(batch_context(), cached.state->data(), cached.state->size(), slot);
+        }
+        if(restored_bytes != 0 &&
            (recurrent || llama_memory_seq_rm(mem, slot, (llama_pos) m.usable, -1)))
         {
             reused = m.usable;
@@ -7243,7 +7280,12 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
     own = BatchRetainedSlot(); // the slot now belongs to the live request
     req.kv_tokens.assign(req.prompt_tokens.begin(), req.prompt_tokens.begin() + reused);
     req.kv_blocks.rebuild(req.kv_tokens);
-    if(!batch_assign_pages_locked(req)) return -1;
+    if(!batch_assign_pages_locked(req))
+    {
+        // friend.cpp: evict idle retained slots' page references before reporting a page stall
+        batch_release_retained_locked(false);
+        if(!batch_assign_pages_locked(req)) return -1;
+    }
     if(reused > 0 && !is_quiet)
     {
         printf("\n[Batch slot %d: reusing %zu of %zu prompt tokens (%s)]", slot, reused, req.prompt_tokens.size(),
@@ -7479,6 +7521,21 @@ static bool batch_claim_waiting_locked()
             llama_sampler_free(req->sampler);
             req->sampler = nullptr;
             req->slot = -1;
+            bool other_active = false;
+            for(const auto & other : batch_requests)
+            {
+                if(batch_owns(other.get()) && other.get() != req && other->slot >= 0 && batch_is_live_state(other->state))
+                {
+                    other_active = true;
+                    break;
+                }
+            }
+            if(!other_active)
+            {
+                // No active requests can free pages; fail cleanly instead of spinning forever.
+                batch_finish_request_locked(*req, stop_reason::ERROR_ENCOUNTERED);
+                continue;
+            }
             req->state = BatchState::WAITING;
             batch_mark_waiting_locked(*req);
             batch_waiting.push_back(req->id);
@@ -7692,7 +7749,8 @@ static bool friend_score_eval(llama_context * ctx, llama_seq_id seq, int n_promp
                               const std::vector<std::vector<llama_token>> & conts,
                               const std::vector<float> & first_logits,
                               const friend_adapters::profile & prof, llama_pos steer_from,
-                              std::vector<std::vector<float>> & out, std::string & err)
+                              std::vector<std::vector<float>> & out, std::string & err,
+                              const std::function<void()> & on_kv_full = {})
 {
     const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
     llama_memory_t mem = llama_get_memory(ctx);
@@ -7739,6 +7797,8 @@ static bool friend_score_eval(llama_context * ctx, llama_seq_id seq, int n_promp
                 llama_memory_seq_cp(mem, seq, jb.s, 0, n_prompt);
                 if(!friend_adapters::bind_seq(prof, ctx, jb.s, steer_from))
                 {
+                    llama_memory_seq_rm(mem, jb.s, -1, -1);
+                    for(const auto & prev : jobs) llama_memory_seq_rm(mem, prev.s, -1, -1);
                     err = "could not bind steering";
                     return false;
                 }
@@ -7763,7 +7823,13 @@ static bool friend_score_eval(llama_context * ctx, llama_seq_id seq, int n_promp
                 }
             }
             if(batch.size() == 0) break;
-            if(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0)
+            int status = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if(status == 1 && on_kv_full)
+            {
+                on_kv_full();
+                status = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+            if(status != 0)
             {
                 err = "decode failed while scoring (KV cache full?)";
                 ok = false;
@@ -7907,7 +7973,10 @@ static void batch_worker_loop(BatchLane * lane)
                 std::string err = ok ? "" : "could not apply the adapter profile";
                 const auto t0 = std::chrono::steady_clock::now();
                 lock.unlock();
-                if(ok) ok = friend_score_eval(batch_context(), slot, n_prompt, scratch, conts, first, prof, from, lps, err);
+                if(ok) ok = friend_score_eval(batch_context(), slot, n_prompt, scratch, conts, first, prof, from, lps, err, [&]() {
+                    std::lock_guard<std::mutex> relock(batch_mutex);
+                    batch_release_retained_locked(false);
+                });
                 lock.lock();
                 BatchGenerateRequest * r = batch_find_request_locked(id);
                 if(!r || !batch_is_live_state(r->state)) continue;
@@ -8278,12 +8347,20 @@ static void batch_worker_loop(BatchLane * lane)
             }
             break;
             }
-            if(req->slot >= 0) trim_draft();
+            if(req->slot < 0 || !batch_is_live_state(req->state))
+            {
+                req->i_batch = -1;
+                continue;
+            }
+            trim_draft();
             req->kv_blocks.rebuild(req->kv_tokens);
             if(!batch_assign_pages_locked(*req)) {
-                ++batch_metrics.kv_page_stalls;
-                batch_finish_request_locked(*req, stop_reason::ERROR_ENCOUNTERED);
-                continue;
+                batch_release_retained_locked(false);
+                if(!batch_assign_pages_locked(*req)) {
+                    ++batch_metrics.kv_page_stalls;
+                    batch_finish_request_locked(*req, stop_reason::ERROR_ENCOUNTERED);
+                    continue;
+                }
             }
             req->i_batch = -1;
 
@@ -8643,7 +8720,17 @@ void gpttype_batch_generate_release(int request_id)
 {
     std::lock_guard<std::mutex> lock(batch_mutex);
     batch_requests.erase(std::remove_if(batch_requests.begin(), batch_requests.end(), [request_id](const std::unique_ptr<BatchGenerateRequest> & req){
-        return req && req->id == request_id && !batch_is_live_state(req->state);
+        if(req && req->id == request_id && !batch_is_live_state(req->state))
+        {
+            if(!req->physical_blocks.empty() && req->lane >= 0 && req->lane < (int) batch_lanes.size() && batch_lanes[req->lane])
+            {
+                auto & allocator = batch_lanes[req->lane]->pages;
+                for(auto id : req->physical_blocks) allocator.release(id);
+                req->physical_blocks.clear();
+            }
+            return true;
+        }
+        return false;
     }), batch_requests.end());
     batch_cv.notify_all();
 }
