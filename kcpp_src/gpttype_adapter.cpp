@@ -7245,7 +7245,13 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
         }
     }
 
-    const size_t best = std::max({own_len, src_len, m.e ? m.usable : (size_t) 0});
+    // friend.cpp: prefer zero-copy in-VRAM reuse (retained own slot or seq_cp from another
+    // sequence) over a RAM/disk prompt-cache restore unless the snapshot saves at least 64
+    // more tokens. src_len is block-aligned to 16 tokens, so without this margin a snapshot
+    // with 1-15 extra tokens triggered a full decompress + copy and duplicated KV cells.
+    const size_t zero_copy_best = std::max(own_len, src_len);
+    const size_t cache_len = (m.e && m.usable >= zero_copy_best + 64) ? m.usable : 0;
+    const size_t best = std::max(zero_copy_best, cache_len);
     size_t reused = 0;
     friend_cache::payload cached; // friend.cpp: uncompressed bytes of the cache entry, if we use one
     if(best > 0 && best == own_len)

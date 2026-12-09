@@ -10216,7 +10216,8 @@ Change Mode<br>
                     return
 
         finally:
-            time.sleep(0.05)
+            if not is_batchable_req:
+                time.sleep(0.05)
             with batched_cond:
                 global_memory["last_active_timestamp"] = datetime.now()
                 global_memory["active_requests"] -= 1
