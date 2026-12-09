@@ -5569,14 +5569,22 @@ static nlohmann::json batch_logprob_item(llama_context * ctx, int row, llama_tok
     const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
     if(vocab <= 0) return item;
     top_n = std::min(top_n, 20);
-    std::vector<int> ids(vocab);
-    std::iota(ids.begin(), ids.end(), 0);
-    const int keep = std::min(std::max(1, top_n), vocab);
-    std::partial_sort(ids.begin(), ids.begin() + keep, ids.end(), [&](int a, int b) {
-        return logits[a] > logits[b];
-    });
-    float max_logit = logits[ids[0]];
-    for(int id : ids) max_logit = std::max(max_logit, logits[id]);
+    std::vector<int> ids;
+    float max_logit = logits[0];
+    if(top_n > 0)
+    {
+        ids.resize(vocab);
+        std::iota(ids.begin(), ids.end(), 0);
+        const int keep = std::min(top_n, vocab);
+        std::partial_sort(ids.begin(), ids.begin() + keep, ids.end(), [&](int a, int b) {
+            return logits[a] > logits[b];
+        });
+        max_logit = logits[ids[0]];
+    }
+    else
+    {
+        for(int id = 1; id < vocab; ++id) max_logit = std::max(max_logit, logits[id]);
+    }
     double denom = 0.0;
     for(int id = 0; id < vocab; ++id) denom += std::exp((double) logits[id] - max_logit);
     if(!(denom > 0.0)) return item;
