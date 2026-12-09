@@ -2578,6 +2578,30 @@ def _friend_neuron_doses(value):
         raise ValueError(f"too many neuron doses ({len(out)} > {FRIEND_NEURON_STEER_MAX})")
     return out
 
+def _friend_steer_from(value):
+    """friend.cpp: steer_from -> the token index the C++ side resolves against the prompt.
+
+    "completion" (alias "generation") is -1: steering starts at the last prompt token, so
+    every generated token is sampled from steered logits while the rest of the prompt stays
+    plain base-model KV that survives dose changes. An int >= 0 is an absolute prompt token
+    index; a negative int counts back from the end of the prompt (-1 == "completion").
+    "prompt" (or 0) steers everything, i.e. the same as leaving the field out."""
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("completion", "generation"):
+            return -1
+        if v in ("prompt", "all"):
+            return 0
+        try:
+            value = int(v)
+        except ValueError:
+            raise ValueError(f"steer_from must be \"completion\", \"prompt\" or a token index, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"steer_from must be \"completion\", \"prompt\" or a token index, not {value!r}")
+    if abs(value) > 1 << 30:
+        raise ValueError("steer_from is out of range")
+    return value
+
 def friend_adapter_profile_spec(genparams):
     """Request fields -> C++ profile spec (see friend/adapters.hpp). Raises ValueError."""
     parts = []
@@ -2596,6 +2620,9 @@ def friend_adapter_profile_spec(genparams):
     parts += [f"C {n} {w!r}" for n, w in _friend_weighted_names(steer, "cvec")]
     neurons = genparams.get("neurons", genparams.get("steer_neurons", None))
     parts += [f"N {l} {n} {d!r}" for l, n, d in _friend_neuron_doses(neurons)]
+    steer_from = genparams.get("steer_from", None)
+    if steer_from is not None:
+        parts.append(f"F {_friend_steer_from(steer_from)}")
     head = genparams.get("head", None)
     if head:
         if not isinstance(head, str) or head not in friend_adapter_pools["head"]:

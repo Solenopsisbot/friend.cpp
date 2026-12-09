@@ -304,6 +304,15 @@ static std::string loaded_latest_logits_head_key = ""; //friend.cpp: head that p
 // a request with a different identity must not reuse it.
 static friend_adapters::profile friend_active_profile;
 static std::string friend_ctx_kv_key = "";
+// friend.cpp: steer_from (see friend_adapters::kv_scope). Only positions [0, limit) of the
+// live seq-0 KV are computed under friend_ctx_kv_key; past it they carry this request's
+// steering dose. SIZE_MAX between requests: friend_steer_tail_guard truncates the live
+// KV back to the limit when a steer_from request ends, so no later request, idle snapshot
+// or cache capture ever sees steered positions under the base key.
+static size_t friend_ctx_kv_limit = SIZE_MAX;
+static friend_adapters::kv_scope friend_active_scope; // this request's KV scope
+static size_t friend_stale_logits_at = SIZE_MAX;      // KV length whose context logits are stale
+static std::string friend_pending_pin;                // cache_pin deferred until the tail is cut
 static std::string friend_logits_head_key = ""; // head that produced the context's current logits
 
 // friend.cpp: tiered prompt cache (friend/prompt_cache.hpp) for the seq-0 path
@@ -4468,6 +4477,8 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         }
         friend_active_profile = friend_adapters::default_profile();
         friend_ctx_kv_key = friend_active_profile.kv_key;
+        friend_active_scope = friend_adapters::kv_scope();
+        friend_active_scope.key = friend_active_profile.kv_key;
         if (!friend_adapters::apply(friend_active_profile, friend_model_contexts()))
         {
             return ModelLoadResult::FAIL;
@@ -5183,10 +5194,15 @@ struct BatchGenerateRequest
     bool render_special = false;
     bool blue_noise = false;
     int rng_type = LLAMA_RNG_TYPE_MT19937;
-    // friend.cpp: adapter profile; adapters are context-wide, so the worker only decodes
-    // requests sharing one profile per llama_decode (see batch_pick_profile_locked)
+    // friend.cpp: adapter profile. LoRA sets and heads are context-wide, so the worker only
+    // decodes requests sharing those per llama_decode (see batch_pick_profile_locked);
+    // steering is bound per sequence, so profile_key leaves it out and different doses
+    // share a decode.
     friend_adapters::profile profile;
     std::string profile_key;
+    // which KV positions this request may share/publish, and under which key (steer_from:
+    // the prompt prefix as base-profile KV); resolved once the prompt is tokenized
+    friend_adapters::kv_scope scope;
     uint64_t last_served_round = 0;
     // upstream fields (samplers, media, stats)
     std::string grammar;
@@ -5223,6 +5239,7 @@ struct BatchGenerateRequest
     std::vector<friend_kv::paged_allocator::page_id> physical_blocks; // scheduler-owned page references
     int reused_tokens = 0;              // friend.cpp: prompt tokens that came from a retained slot / cache
     bool capture_after_decode = false;  // friend.cpp: snapshot into the prompt cache once this prefill lands
+    bool capture_at_finish = false;     // friend.cpp: same, deferred until a steered tail is cut off
     std::vector<int> checkpoints;       // friend.cpp: turn-boundary positions to snapshot at (recurrent models)
     bool checkpoint_after_decode = false;
     int prompt_pos = 0;
@@ -5410,7 +5427,7 @@ static bool batch_assign_pages_locked(BatchGenerateRequest & req) {
     batch_release_pages_locked(req.physical_blocks);
     req.physical_blocks.reserve(req.kv_blocks.hashes.size());
     for(uint64_t hash : req.kv_blocks.hashes) {
-        const auto id = batch_pages_for().acquire(batch_physical_key(hash, req.profile.kv_key));
+        const auto id = batch_pages_for().acquire(batch_physical_key(hash, req.scope.key));
         if(id == friend_kv::paged_allocator::invalid_page) {
             batch_release_pages_locked(req.physical_blocks);
             return false;
@@ -5620,7 +5637,7 @@ static int batch_choose_lane_locked(const friend_adapters::profile & profile) {
     // identity is shared.  Include the head key so base and alternate heads
     // can actually occupy separate native lanes instead of serialising behind
     // one context and defeating the point of --profile-lanes.
-    const std::string lane_key = profile.execution_key + "|head=" + profile.head_key;
+    const std::string lane_key = profile.lora_key + "|head=" + profile.head_key;
     const size_t minimum = *std::min_element(load.begin(), load.end());
     int id = -1;
     for(const auto & lane : batch_lanes)
@@ -6604,14 +6621,26 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
         const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(batch_context()), req.slot);
         // friend.cpp: media placeholder ids are not unique per image, so a media request's KV
         // is never offered for prefix reuse
-        if(reason != stop_reason::ERROR_ENCOUNTERED && !req.has_media() && pmax >= 0 && (size_t) pmax + 1 == req.kv_tokens.size())
+        bool keep_ok = reason != stop_reason::ERROR_ENCOUNTERED && !req.has_media() && pmax >= 0 && (size_t) pmax + 1 == req.kv_tokens.size();
+        if(keep_ok && req.kv_tokens.size() > req.scope.limit)
+        {
+            // friend.cpp: steer_from -- only the unsteered prefix may outlive the request
+            keep_ok = llama_memory_seq_rm(llama_get_memory(batch_context()), req.slot, (llama_pos) req.scope.limit, -1);
+            if(keep_ok) req.kv_tokens.resize(req.scope.limit);
+        }
+        if(keep_ok)
         {
             keep.valid = true;
             keep.tokens = req.kv_tokens;
             keep.blocks.rebuild(keep.tokens);
             keep.physical_blocks = std::move(req.physical_blocks);
-            keep.kv_key = req.profile.kv_key;
+            keep.kv_key = req.scope.key;
             keep.retained_at = batch_round_for();
+            // the steered tail kept this prefix out of the prefill-time snapshot
+            if(req.capture_at_finish && friend_cache_on && keep.tokens.size() >= friend_cache::global().min_tokens())
+            {
+                friend_cache_capture_seq(batch_context(), req.slot, keep.tokens, keep.kv_key, "batch-prefix");
+            }
         }
         else
         {
@@ -6925,6 +6954,7 @@ static bool batch_prepare_media_request(BatchGenerateRequest & req)
     }
 
     req.prompt_token_count = req.prompt_tokens.size();
+    req.scope = friend_adapters::scope_for(req.profile, req.prompt_tokens.size()); // friend.cpp
     req.reused_prompt_token_count = 0;
     req.reused_tokens = 0;
     req.prompt_pos = 0;
@@ -7040,9 +7070,9 @@ static int batch_pick_slot_locked(const BatchGenerateRequest & req, Occupied occ
             lru_at = batch_retained_for()[slot].retained_at;
             lru = slot;
         }
-        if(batch_retained_for()[slot].kv_key == req.profile.kv_key)
+        if(batch_retained_for()[slot].kv_key == req.scope.key)
         {
-            const size_t len = friend_batch_usable(batch_retained_for()[slot].tokens, req.prompt_tokens, recurrent);
+            const size_t len = std::min(req.scope.limit, friend_batch_usable(batch_retained_for()[slot].tokens, req.prompt_tokens, recurrent));
             if(len > best_len)
             {
                 best_len = len;
@@ -7081,10 +7111,15 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
         return 0;
     }
 
+    // friend.cpp: every source below is a (tokens, key) record whose KV is entirely under
+    // `key`; under steer_from this request can only take base-key KV, and only below its F
+    const std::string & want_key = req.scope.key;
+    const size_t limit = req.scope.limit;
     size_t own_len = 0;
-    if(own.valid && own.kv_key == req.profile.kv_key)
+    if(own.valid && own.kv_key == want_key)
     {
         own_len = friend_batch_usable(own.tokens, req.prompt_tokens, recurrent);
+        if(own_len > limit) own_len = recurrent ? 0 : limit; // a recurrent state can't be cut
     }
 
     // attention models: any other sequence's KV can be shared (unified cells, no copy)
@@ -7096,17 +7131,22 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
         for(auto & other : batch_requests)
         {
             if(batch_owns(other.get()) && other.get() != &req && other->slot >= 0 && other->slot != slot && batch_is_live_state(other->state) &&
-               other->profile.kv_key == req.profile.kv_key)
+               other->scope.key == want_key)
             {
-                const size_t l = friend_batch_block_usable(other->kv_tokens, req.prompt_tokens);
+                // a live sequence only vouches for its positions below its own limit
+                size_t l = friend_batch_block_usable(other->kv_tokens, req.prompt_tokens);
+                l = std::min({l, other->scope.limit, limit});
+                l -= l % friend_kv::block_table::block_tokens;
                 if(l > src_len) { src_len = l; src_seq = other->slot; src_tokens = &other->kv_tokens; }
             }
         }
         for(int s2 = 1; s2 < (int) batch_retained_for().size(); ++s2)
         {
-            if(s2 != slot && batch_retained_for()[s2].valid && batch_retained_for()[s2].kv_key == req.profile.kv_key)
+            if(s2 != slot && batch_retained_for()[s2].valid && batch_retained_for()[s2].kv_key == want_key)
             {
-                const size_t l = friend_batch_block_usable(batch_retained_for()[s2].tokens, req.prompt_tokens);
+                size_t l = friend_batch_block_usable(batch_retained_for()[s2].tokens, req.prompt_tokens);
+                l = std::min(l, limit);
+                l -= l % friend_kv::block_table::block_tokens;
                 if(l > src_len) { src_len = l; src_seq = s2; src_tokens = &batch_retained_for()[s2].tokens; }
             }
         }
@@ -7116,7 +7156,12 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
     friend_cache::match m;
     if(friend_cache_on)
     {
-        m = friend_cache::global().find(req.prompt_tokens, req.profile.kv_key, "", recurrent); // batching never carries media
+        m = friend_cache::global().find(req.prompt_tokens, want_key, "", recurrent); // batching never carries media
+        if(m.e && m.usable > limit)
+        {
+            if(recurrent) m = friend_cache::match();
+            else m.usable = limit;
+        }
         if(m.e && m.usable > req.prompt_tokens.size() - 1)
         {
             if(recurrent)
@@ -7306,6 +7351,11 @@ static bool batch_claim_waiting_locked()
         {
             batch_waiting.erase(std::remove(batch_waiting.begin(), batch_waiting.end(), request_id), batch_waiting.end());
             continue;
+        }
+        if(req->paused_kv.empty())
+        {
+            // a resumed request keeps the scope its KV was computed under
+            req->scope = friend_adapters::scope_for(req->profile, req->prompt_tokens.size());
         }
         if(!batch_watermark_allows_locked(*req)) {
             ++batch_metrics.watermark_stalls;
@@ -7649,7 +7699,8 @@ static void batch_worker_loop(BatchLane * lane)
                 const int id = media_req->id;
                 if(media_req->abort_requested) { batch_finish_request_locked(*media_req, stop_reason::INVALID); continue; }
                 // the media decode runs under this request's adapter profile like any prefill
-                if(!friend_adapters::apply(media_req->profile, {batch_context()}))
+                if(!friend_adapters::apply(media_req->profile, {batch_context()}) ||
+                   !friend_adapters::bind_seq(media_req->profile, batch_context(), media_req->slot, media_req->scope.steer_from))
                 {
                     batch_finish_request_locked(*media_req, stop_reason::ERROR_ENCOUNTERED);
                     continue;
@@ -7839,6 +7890,15 @@ static void batch_worker_loop(BatchLane * lane)
         {
             std::lock_guard<std::mutex> lock(batch_mutex);
             if(active_profile && !friend_adapters::apply(*active_profile, {batch_context()})) decode_status = -1;
+            // steering rides per sequence: each scheduled request binds its own dose (a
+            // no-op when unchanged), so different doses share this decode
+            for(int request_id : scheduled_ids)
+            {
+                BatchGenerateRequest * req = batch_find_request_locked(request_id);
+                if(decode_status == 0 && req && req->slot >= 0 &&
+                   !friend_adapters::bind_seq(req->profile, batch_context(), req->slot, req->scope.steer_from))
+                    decode_status = -1;
+            }
 
         }
         if(decode_status == 0)
@@ -7878,7 +7938,8 @@ static void batch_worker_loop(BatchLane * lane)
             if(batch_owns(req_ptr.get()) && req_ptr->checkpoint_after_decode && req_ptr->slot >= 0)
             {
                 req_ptr->checkpoint_after_decode = false;
-                friend_cache_capture_seq(batch_context(), req_ptr->slot, req_ptr->kv_tokens, req_ptr->profile.kv_key, "turn");
+                if(req_ptr->kv_tokens.size() <= req_ptr->scope.limit)
+                    friend_cache_capture_seq(batch_context(), req_ptr->slot, req_ptr->kv_tokens, req_ptr->scope.key, "turn");
             }
         }
         const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(batch_context()));
@@ -7907,7 +7968,10 @@ static void batch_worker_loop(BatchLane * lane)
             if(req->capture_after_decode)
             {
                 req->capture_after_decode = false;
-                friend_cache_capture_seq(batch_context(), req->slot, req->kv_tokens, req->profile.kv_key, "batch-prefill");
+                if(req->kv_tokens.size() <= req->scope.limit)
+                    friend_cache_capture_seq(batch_context(), req->slot, req->kv_tokens, req->scope.key, "batch-prefill");
+                else
+                    req->capture_at_finish = true; // steered tail: snapshot the prefix once it's cut
             }
             if(req->i_batch_is_prefill && req->generation_start_time.time_since_epoch().count() == 0)
             {
@@ -8054,7 +8118,8 @@ int gpttype_batch_generate_submit(const generation_inputs inputs)
             return -2; // overload: the API layer must not silently fall back to legacy generation
         }
     }
-    const std::string requested_profile_key = profile.execution_key + "|" + profile.head_key;
+    // steering is per sequence (bind_seq): only the LoRA set and head split decodes
+    const std::string requested_profile_key = profile.lora_key + "|" + profile.head_key;
     if(friend_max_lora_profiles > 0) {
         std::unordered_set<std::string> live_profiles;
         for(const auto & pending : batch_requests) {
@@ -8118,6 +8183,7 @@ int gpttype_batch_generate_submit(const generation_inputs inputs)
     req->render_special = inputs.render_special;
     req->blue_noise = inputs.blue_noise;
     req->profile = profile;
+    req->scope.key = profile.kv_key; // refined by scope_for once the prompt is tokenized
     req->lane = req->disaggregated_prefill ? 0 : batch_choose_lane_locked(profile);
     req->profile_key = requested_profile_key;
     req->grammar = inputs.grammar ? inputs.grammar : "";
@@ -8905,7 +8971,7 @@ static int get_nearby_compatible_smartcache_slot()
             continue;
         }
         const auto & slot_tokens = savestates[i].savestate_context_tokens;
-        if(slot_tokens.empty() || savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_profile.kv_key)
+        if(slot_tokens.empty() || savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_scope.key)
         {
             continue;
         }
@@ -9032,6 +9098,10 @@ static bool friend_cache_capture(const char * label, bool pinned = false)
     {
         return false;
     }
+    if((size_t) pmax + 1 > friend_ctx_kv_limit)
+    {
+        return false; // friend.cpp: the KV reaches into a steer_from request's steered tail
+    }
     const auto t_capture = std::chrono::steady_clock::now(); // friend.cpp: capture latency (blocks generation)
     auto e = std::make_shared<friend_cache::entry>();
     e->tokens.assign(current_context_tokens.begin(), current_context_tokens.begin() + n_kv);
@@ -9072,7 +9142,7 @@ static bool friend_cache_capture(const char * label, bool pinned = false)
     }
     // next-token logits are only meaningful if the last decode ended exactly at pmax,
     // which holds whenever the snapshot covers everything that is in the KV
-    if(n_kv == (size_t) pmax + 1)
+    if(n_kv == (size_t) pmax + 1 && n_kv != friend_stale_logits_at)
     {
         const float * lg = draft_is_mtp ? llama_get_logits_ith(llama_ctx_v4, -1) : llama_get_logits(llama_ctx_v4);
         if(lg)
@@ -9255,7 +9325,7 @@ static std::vector<int> friend_plan_checkpoints(const std::vector<int> & embd_in
 static void friend_cache_select(const std::vector<int> & embd_inp, bool is_recurrent, bool live_can_shift)
 {
     auto & store = friend_cache::global();
-    const bool live_ok = friend_ctx_kv_key == friend_active_profile.kv_key;
+    const bool live_ok = friend_ctx_kv_key == friend_active_scope.key;
     size_t live = 0;
     if(live_ok)
     {
@@ -9272,7 +9342,7 @@ static void friend_cache_select(const std::vector<int> & embd_inp, bool is_recur
     friend_cache::match m;
     if(!keep_live)
     {
-        m = store.find(embd_inp, friend_active_profile.kv_key, friend_media_hash(), is_recurrent);
+        m = store.find(embd_inp, friend_active_scope.key, friend_media_hash(), is_recurrent);
     }
     if(m.e && m.usable >= live + 32)
     {
@@ -9383,10 +9453,71 @@ struct FriendGenMarker
     }
 };
 
+// friend.cpp: end of a steer_from request on seq 0 -- cut the live KV back to the part that
+// is plain base-profile KV (friend_ctx_kv_limit), so the steered tail can never be reused as
+// if it were unsteered. Runs on every exit path; declared after the legacy guard so it runs
+// while the context is still exclusively ours, and before the idle snapshot is armed.
+static void friend_enforce_kv_limit()
+{
+    if(friend_ctx_kv_limit == SIZE_MAX || !llama_ctx_v4)
+    {
+        return;
+    }
+    const size_t n = friend_ctx_kv_limit;
+    friend_ctx_kv_limit = SIZE_MAX;
+    const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(llama_ctx_v4), 0);
+    if(pmax < 0 || (size_t) pmax + 1 <= n)
+    {
+        friend_pending_pin.clear(); // nothing steered was evaluated, so the pin already happened
+        return;
+    }
+    bool ok = llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), 0, (llama_pos) n, -1);
+    if(ok && draft_ctx)
+    {
+        ok = llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, (llama_pos) n, -1);
+    }
+    // the KV positions only line up with current_context_tokens while its first n are the
+    // ones this request evaluated; anything else (or a recurrent state that can't roll back)
+    // gets a clean slate rather than a guess
+    if(!ok || current_context_tokens.size() < n)
+    {
+        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), 0, -1, -1);
+        if(draft_ctx) llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, -1, -1);
+        kcpp_dspark_rewind(0);
+        current_context_tokens.clear();
+        n_past = 0;
+    }
+    else
+    {
+        kcpp_dspark_rewind((int) n);
+        // Keep one token past the KV, the token at the steer point itself, exactly like the
+        // state after an ordinary generation (the last sampled token is never decoded).
+        // ContextFastForward never reuses the final token of current_context_tokens, so
+        // truncating to exactly n would make the next request re-evaluate token n-1 too. That
+        // costs a token, but worse, it recomputes n-1's KV in a 2-token batch, which is not
+        // bit-identical to the prefill's. Repeated steered turns then drift apart at near-ties.
+        current_context_tokens.resize(std::min(current_context_tokens.size(), n + 1));
+        n_past = std::min(n_past, (int) n);
+    }
+    loaded_latest_logits.clear();
+    friend_stale_logits_at = n; // KV length; the context's logits are for a later position
+    if(!friend_pending_pin.empty())
+    {
+        friend_cache_capture(friend_pending_pin.c_str(), true);
+        friend_pending_pin.clear();
+    }
+}
+
+struct FriendSteerTailGuard
+{
+    ~FriendSteerTailGuard() { friend_enforce_kv_limit(); }
+};
+
 generation_outputs gpttype_generate(const generation_inputs inputs)
 {
     FriendGenMarker friend_gen_marker; // friend.cpp: before the guard, so it's destroyed after it
     BatchLegacyGuard batch_legacy_guard;
+    FriendSteerTailGuard friend_steer_tail_guard; // friend.cpp: destroyed first (see friend_enforce_kv_limit)
     generation_outputs output;
 
     if(kcpp_data==nullptr)
@@ -9890,6 +10021,26 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
 
     AppendDedicatedMemoryAndNegativePrompt(embd_inp, embd_inp_mem, negprompt_tokens, kcpp_data->n_predict, nctx);
 
+    // friend.cpp: the prompt is final, so steer_from can be resolved against it. Steering is
+    // bound to seq 0 of every main-model context before anything (CFG included) is decoded.
+    if(file_format == FileFormat::GGUF_GENERIC)
+    {
+        friend_active_scope = friend_adapters::scope_for(friend_active_profile, embd_inp.size());
+        for(llama_context * ctx : friend_model_contexts())
+        {
+            if(!friend_adapters::bind_seq(friend_active_profile, ctx, 0, friend_active_scope.steer_from))
+            {
+                output.text = nullptr;
+                output.status = 0;
+                output.prompt_tokens = output.completion_tokens = 0;
+                last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                output.stopreason = last_stop_reason;
+                generation_finished = true;
+                return output;
+            }
+        }
+    }
+
     //prepare negative prompt
     if(guidance_ctx && negprompt_tokens.size()>0 && inputs.guidance_scale!=1.0f)
     {
@@ -9988,7 +10139,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     // {
                     //     printf("%d, ",savestates[i].savestate_context_tokens[x]);
                     // }
-                    if(savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_profile.kv_key)
+                    if(savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_scope.key)
                     {
                         target_usable = false;
                     }
@@ -10051,7 +10202,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         continue;
                     }
                     float similaritybeat = ComputePrefixMatchPercent(savestates[i].savestate_context_tokens,embd_inp);
-                    if(savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_profile.kv_key)
+                    if(savestates[i].media_signature!=media_composite_image_signature || savestates[i].kv_key!=friend_active_scope.key)
                     {
                         continue;
                     }
@@ -10094,14 +10245,30 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
     // friend.cpp: KV computed under a different LoRA/steering set is not reusable. SmartCache
     // above has already had its chance to stash it (tagged with its own key) or to load a
     // compatible slot; whatever is live now must match the request or be thrown away.
-    if(file_format==FileFormat::GGUF_GENERIC && friend_ctx_kv_key != friend_active_profile.kv_key)
+    if(file_format==FileFormat::GGUF_GENERIC && friend_ctx_kv_key != friend_active_scope.key)
     {
         if(!current_context_tokens.empty() && !is_quiet)
         {
             printf("\n[Adapter profile changed, reprocessing context: %s]\n", friend_active_profile.describe().c_str());
         }
         current_context_tokens.clear();
-        friend_ctx_kv_key = friend_active_profile.kv_key;
+        friend_ctx_kv_key = friend_active_scope.key;
+    }
+    if(file_format==FileFormat::GGUF_GENERIC)
+    {
+        // whatever this request evaluates past the limit is steered (truncated at the end)
+        friend_ctx_kv_limit = friend_active_scope.limit;
+        // ...and nothing past the limit may be reused either: the live context can hold
+        // unsteered KV beyond this request's steer point (an earlier plain request on the same
+        // transcript), which must be recomputed with steering. Keeping one token past the limit
+        // lets fast-forward reuse exactly `limit` (it never reuses the final context token).
+        // A recurrent state can't be rolled back, so that starts over.
+        const size_t lim = friend_active_scope.limit;
+        if(lim != SIZE_MAX && current_context_tokens.size() > lim)
+        {
+            if(is_recurrent) current_context_tokens.clear();
+            else current_context_tokens.resize(std::min(current_context_tokens.size(), lim + 1));
+        }
     }
 
     if (file_format == FileFormat::RWKV_1 || file_format==FileFormat::RWKV_2 || is_recurrent)
@@ -10776,7 +10943,12 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     const size_t prefilled = n_past > friend_n_past_after_ff ? (size_t)(n_past - friend_n_past_after_ff) : 0;
                     if(pin)
                     {
-                        friend_cache_capture(inputs.cache_pin_label, true);
+                        // under steer_from the processed prompt ends in steered positions:
+                        // pin its base prefix once friend_enforce_kv_limit has cut them off
+                        if(!friend_cache_capture(inputs.cache_pin_label, true) && friend_ctx_kv_limit != SIZE_MAX)
+                        {
+                            friend_pending_pin = inputs.cache_pin_label;
+                        }
                     }
                     else if(!is_recurrent && prefilled >= friend_cache_capture_tokens && friend_idle_ms <= 0)
                     {
