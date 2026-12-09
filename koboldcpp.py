@@ -1160,6 +1160,10 @@ def init_library():
     handle.friend_cache_pin.restype = ctypes.c_bool
     handle.friend_build_steering.argtypes = [ctypes.c_char_p]
     handle.friend_build_steering.restype = ctypes.c_char_p
+    handle.friend_score.argtypes = [ctypes.c_char_p]
+    handle.friend_score.restype = ctypes.c_char_p
+    handle.friend_activations.argtypes = [ctypes.c_char_p]
+    handle.friend_activations.restype = ctypes.c_char_p
     handle.sd_load_model.argtypes = [sd_load_model_inputs]
     handle.sd_load_model.restype = ctypes.c_bool
     handle.sd_generate.argtypes = [sd_generation_inputs]
@@ -9432,6 +9436,48 @@ Change Mode<br>
                 if result.get("ok"):
                     friend_adapter_pools["cvec"][result["name"]] = result.get("path") or "<memory>"
                 response_body = json.dumps(result).encode()
+            elif clean_path.endswith(('/api/extra/score', '/api/extra/activations')):
+                # friend.cpp: continuation scoring and residual-stream readout (see FRIEND.md).
+                # Both take the usual adapter fields (lora/steer/neurons/steer_from/cache_salt),
+                # turned into the same native profile spec a generate request would carry.
+                status = 200
+                try:
+                    tmp = json.loads(body) if body else {}
+                    if not isinstance(tmp, dict):
+                        raise ValueError("request body must be a JSON object")
+                    adapter_err = friend_adapter_request_error(tmp)
+                    if adapter_err:
+                        raise ValueError(adapter_err)
+                    tmp["adapter_profile"] = friend_adapter_profile_spec(tmp)
+                    native_body = json.dumps(tmp).encode("UTF-8")
+                except (ValueError, TypeError) as exc:
+                    native_body = None
+                    result = {"error": str(exc)}
+                if native_body is not None:
+                    if clean_path.endswith('/score'):
+                        # In batch mode scoring is admitted by the batch worker like any other
+                        # request (it prefills the prompt into a slot and shares that slot's KV
+                        # with scratch sequences), so it must not hold the generation lock:
+                        # release it and count as a batched runner, exactly like text gen does.
+                        # Otherwise it runs on the single-sequence context and needs the lock.
+                        if continuous_batching_python_eligible(tmp, 2):
+                            modelbusy.release()
+                            is_batchable_req = True
+                            with batched_cond:
+                                batched_request_runner_count += 1
+                        result = json.loads((handle.friend_score(native_body) or b"{}").decode("UTF-8", "ignore"))
+                    else:
+                        # activations run in a private side context, but building it allocates a
+                        # compute graph on the same device: keep it serialized behind modelbusy
+                        result = json.loads((handle.friend_activations(native_body) or b"{}").decode("UTF-8", "ignore"))
+                if "error" in result:
+                    status = 400
+                response_body = json.dumps(result).encode()
+                self.send_response(status)
+                self.send_header('content-length', str(len(response_body)))
+                self.end_headers(content_type='application/json')
+                self.wfile.write(response_body)
+                return
             elif clean_path.endswith(('/api/extra/cache/clear', '/api/extra/cache/pin')):
                 # friend.cpp: prompt cache management
                 if not self.secure_endpoint():

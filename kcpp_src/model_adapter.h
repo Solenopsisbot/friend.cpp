@@ -162,6 +162,9 @@ bool gpttype_friend_cache_pin(uint64_t id, bool pinned);
 // friend.cpp: build a steering vector from contrastive prompts (friend/steering.hpp); JSON in, JSON out
 std::string gpttype_friend_build_steering(const std::string & request_json);
 std::string gpttype_friend_validate_profile(const char * spec); // friend.cpp: "" = valid
+// friend.cpp: /api/extra/score and /api/extra/activations; JSON in, JSON out
+std::string gpttype_friend_score(const std::string & request_json);
+std::string gpttype_friend_activations(const std::string & request_json);
 int get_oldest_slot(int excludeSlotId);
 void touch_slot(int slot);
 int get_identical_existing_slot();
