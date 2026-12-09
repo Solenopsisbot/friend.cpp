@@ -475,7 +475,8 @@ class generation_inputs(ctypes.Structure):
                 ("logprobs", ctypes.c_int),
                 ("prompt_logprobs", ctypes.c_int),
                 ("disaggregated_prefill", ctypes.c_bool),
-                ("friend_draft_max", ctypes.c_int)]
+                ("friend_draft_max", ctypes.c_int),
+                ("logit_ids", ctypes.c_char_p)]
 
 class generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -3030,6 +3031,14 @@ def generate(genparams, stream_flag=False):
     # ngram/suffix draft length, zero disables drafting for this request.
     draft_budget = genparams.get("speculative_tokens", genparams.get("num_speculative_tokens", None))
     inputs.friend_draft_max = -1 if draft_budget is None else max(0, min(32, tryparseint(draft_budget, 0)))
+    # friend.cpp: probe tokens reported at every generated position (batch path only); shows
+    # up as completion_logprobs[i]["logit_ids"]. Capped at 64 ids to keep the JSON small.
+    probe_ids = genparams.get("logit_ids", None)
+    if isinstance(probe_ids, list) and probe_ids:
+        probe_ids = [int(t) for t in probe_ids[:64] if isinstance(t, int) and not isinstance(t, bool) and t >= 0]
+        inputs.logit_ids = ",".join(str(t) for t in probe_ids).encode("UTF-8")
+    else:
+        inputs.logit_ids = b""
     try:
         inputs.adapter_profile = friend_adapter_profile_spec(genparams).encode("UTF-8")
     except ValueError as e:

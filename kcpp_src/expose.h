@@ -204,6 +204,10 @@ struct generation_inputs
     // friend.cpp: per-request cap for history-based speculative tokens.
     // -1 uses the server flag, 0 disables it for this request.
     const int friend_draft_max = -1;
+    // friend.cpp: comma separated token ids whose logprobs are reported at every generated
+    // position (batch path only), e.g. "40,1135". Empty/null disables. Must stay last so the
+    // ctypes mirror in koboldcpp.py only ever grows at the end.
+    const char * logit_ids = nullptr;
 };
 struct generation_outputs
 {

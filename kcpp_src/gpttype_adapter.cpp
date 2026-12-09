@@ -5175,6 +5175,9 @@ struct BatchGenerateRequest
     uint64_t waiting_since_epoch = 0;
     int logprobs = -1;
     int prompt_logprobs = -1;
+    // logit_ids: tokens whose logprobs are reported at every generated position, whatever
+    // was sampled (a "how likely was she to say X here" probe). Non-empty forces logprobs >= 0.
+    std::vector<llama_token> logit_ids;
     BatchState state = BatchState::WAITING;
     std::string prompt;
     std::string prompt_added_memory;
@@ -5556,7 +5559,8 @@ static std::string batch_empty_string = "";
 // completion logprobs. This reads the logits row produced by the current batch;
 // it never touches the shared legacy top-picks history, so concurrent requests
 // remain independent.
-static nlohmann::json batch_logprob_item(llama_context * ctx, int row, llama_token selected, int top_n)
+static nlohmann::json batch_logprob_item(llama_context * ctx, int row, llama_token selected, int top_n,
+                                         const std::vector<llama_token> * probe_ids = nullptr)
 {
     nlohmann::json item;
     if(!ctx || row < 0 || top_n < 0) return item;
@@ -5592,6 +5596,15 @@ static nlohmann::json batch_logprob_item(llama_context * ctx, int row, llama_tok
     item["logprob"] = (float) selected_lp;
     item["top_logprobs"] = nlohmann::json::array();
     for(int i = 0; i < std::min(top_n, vocab); ++i) item["top_logprobs"].push_back(one(ids[i]));
+    if(probe_ids && !probe_ids->empty())
+    {
+        // same normalisation as the selected token: the post-steering, pre-sampler distribution
+        item["logit_ids"] = nlohmann::json::array();
+        for(const llama_token id : *probe_ids)
+            if(id >= 0 && id < vocab)
+                item["logit_ids"].push_back({{"token_id", id},
+                    {"logprob", (float) ((double) logits[id] - max_logit - std::log(denom))}});
+    }
     return item;
 }
 
@@ -7626,7 +7639,7 @@ static void batch_sample_after_media_locked(BatchGenerateRequest & req)
     req.generated_token_ids.push_back(sampled);
     if(req.logprobs >= 0)
     {
-        const auto item = batch_logprob_item(batch_context(), -1, sampled, req.logprobs);
+        const auto item = batch_logprob_item(batch_context(), -1, sampled, req.logprobs, &req.logit_ids);
         if(!item.empty()) req.completion_logprob_items.push_back(item);
     }
     req.completion_token_count++;
@@ -8222,7 +8235,7 @@ static void batch_worker_loop(BatchLane * lane)
             req->generated_token_ids.push_back(sampled);
             if(req->logprobs >= 0)
             {
-                const auto item = batch_logprob_item(batch_context(), req->ngram_rows[row], sampled, req->logprobs);
+                const auto item = batch_logprob_item(batch_context(), req->ngram_rows[row], sampled, req->logprobs, &req->logit_ids);
                 if(!item.empty()) req->completion_logprob_items.push_back(item);
             }
             req->completion_token_count++;
@@ -8369,6 +8382,16 @@ int gpttype_batch_generate_submit(const generation_inputs inputs)
     req->disaggregated_prefill = inputs.disaggregated_prefill && friend_disaggregated_prefill;
     req->logprobs = std::clamp(inputs.logprobs, -1, 20);
     req->prompt_logprobs = std::clamp(inputs.prompt_logprobs, -1, 20);
+    if(inputs.logit_ids && inputs.logit_ids[0])
+    {
+        // Python already validated the list; out-of-vocab ids are dropped again when the
+        // item is built, so a stray value can never index past the logits row.
+        std::stringstream ss(inputs.logit_ids);
+        std::string tok;
+        while(std::getline(ss, tok, ',') && req->logit_ids.size() < 64)
+            if(!tok.empty()) req->logit_ids.push_back((llama_token) std::strtol(tok.c_str(), nullptr, 10));
+        if(!req->logit_ids.empty() && req->logprobs < 0) req->logprobs = 0;
+    }
     ++batch_metrics.submitted;
     req->prompt = inputs.prompt ? inputs.prompt : "";
     req->prompt_added_memory = inputs.memory ? inputs.memory : "";
