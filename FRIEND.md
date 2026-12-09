@@ -19,7 +19,7 @@ From **PrismML's llama.cpp**: Bonsai 1-bit/ternary GGUF quantisation types. Q1_0
 friend.cpp-specific features, described below:
 
 1. **Blue-noise sampling** -- anti-correlated randomness: fewer streaks for the model to amplify into loops (context collapse) or derailing
-2. **Per-request adapter profiles** -- LoRA mix, steering vectors, and LM head swaps, per request
+2. **Per-request adapter profiles** -- LoRA mix, steering vectors, and LM head swaps, per request; per-sequence steering in batched decode, `steer_from` partial steering, continuation scoring and activation readout
 3. **Tiered prompt cache** -- RAM + disk caching of KV state with automatic prefix reuse
 4. **DSpark speculative drafters** -- PrismML's standalone drafters wired into `--draftmodel`, cache-aware
 5. **Fast 1-bit / ternary decode on old NVIDIA GPUs** -- a bit-plane mat-vec path for Q1_0 / PQ2_0 on GPUs without `dp4a` (Maxwell)
@@ -216,7 +216,22 @@ Strengths are multipliers on each stored direction vector. Multiple vectors are 
 ```
 Each key is `"<layer>:<neuron>"`, and the value is a dose added straight to that residual-stream channel. No pool file needed. `layer` uses control-vector numbering: the dose goes on the output of transformer block `layer`, valid from `1` to `n_layer-1`. Block 0 has no steering slot in llama. `neuron` is a hidden-state channel from `0` to `n_embd-1`. Repeated keys (or the same key across a list of objects) add together, and a dose of `0` is dropped.
 
-Doses go into the same per-layer bias as `"steer"`, so the two combine freely and cost nothing extra at decode time. They also behave the same way for caching: a different set of doses means different KV, so the prompt cache and the batcher key on them. An out-of-range layer or neuron fails the request. Up to 65536 doses per request.
+Doses go into the same per-layer bias as `"steer"`, so the two combine freely and cost nothing extra at decode time. They also behave the same way for caching: a different set of doses means different KV, so the prompt cache keys on them (unless `steer_from` is set, see below). An out-of-range layer or neuron fails the request. Up to 65536 doses per request.
+
+**Steer only the tail** -- `"steer_from"`:
+```json
+{"neurons": {"12:4071": 3.5}, "steer_from": "completion"}
+```
+Applies `steer`/`neurons` only at token positions at or after a point, so the prompt is processed (and cached) exactly as without steering:
+
+| Value | Steered positions |
+|---|---|
+| `"completion"` | the last prompt token onward, so the first generated token is already sampled from steered logits. The usual choice. |
+| `"prompt"` or `0` | everything (same as leaving it out) |
+| `N` (int >= 0) | prompt token `N` onward (counted after BOS/memory are added) |
+| `-N` | the last `N` prompt tokens onward |
+
+Ignored when the request has no steering. See [Partial steering, scoring and readout](#partial-steering-scoring-and-readout) for what this does to caching.
 
 **LM head** -- `"head"`:
 ```json
@@ -247,6 +262,7 @@ Returns:
 This matters for performance, so pay attention to it:
 
 - **LoRA, steering vector or neuron-dose changes invalidate the KV cache.** The prompt cache keys on the adapter set, so each unique combination gets its own cached prefixes. Switching adapters means reprocessing the prompt (or restoring a cache snapshot for that adapter set).
+- **Except with `steer_from`.** The positions before the steer point are computed without steering, so they are cached and reused under the *unsteered* key (LoRA + `cache_salt` only): a dose change only costs the steered tail, typically one token. Positions at or after the steer point are never reused by anyone, not even by the same dose (details below).
 - **Head swaps do NOT invalidate the KV cache.** The head only affects the final projection after the transformer stack, so switching heads per request is nearly free. This is why head-only fine-tunes are the recommended approach for per-persona customisation.
 
 ### Building steering vectors
@@ -270,6 +286,139 @@ It reads the residual stream at the end of every layer, takes the difference bet
 - Rebuilding a vector under the same name is safe: the prompt cache keys on the vector's content, never on its name alone.
 - The endpoint respects `--password`, and it is serialized with generation.
 
+### Partial steering, scoring and readout
+
+Built for a "voice" workload: a base model speaks for several personas, every turn
+sends a long, mostly unchanged transcript plus an emotion dose that changes almost
+every turn, and next-speaker selection scores a few `"\nName:"` continuations on the
+same transcript.
+
+**Per-sequence steering.** Steering (`steer` and `neurons`) no longer goes through the
+context-wide control vector. Each context keeps a small per-sequence table: one row of
+`n_embd` floats per layer per sequence, plus an all-zero row. Every token in a batch
+looks up its sequence's row, or the zero row if its position is before that sequence's
+`steer_from`, and adds it (a `get_rows` + `add` per layer). So:
+
+- requests with different doses run in the **same** `llama_decode` call. The batcher
+  now groups and lane-routes on LoRA + head only. Before, every distinct dose was its own
+  profile group, and each switch re-reserved the scheduler.
+- an unsteered row adds exactly `0.0f`, so the KV it produces is bit-identical to an
+  unsteered request's. That is what makes `steer_from` cache-safe.
+- the table is allocated per context when the context is created (`n_seq_max + 1` rows x
+  `n_embd` x layers of F32, about 7 MiB for an 8B model with 4 slots plus the scoring scratch sequences). It is
+  only wired into the graph once some request has actually steered.
+
+**`steer_from` and the cache.** The rule: *KV computed with steering is never published
+as reusable.* With `steer_from` resolving to prompt position `F`:
+
+- the request's cache key is the unsteered key (LoRA + `cache_salt`), with a limit of `F`
+  tokens. Retained batch slots, shared prefixes, prompt-cache lookups and snapshots
+  only ever see the first `F` tokens.
+- at the end of the request the steered tail (`F` onward, including generated tokens) is
+  truncated from the retained slot (batch) or from the live context (single-user).
+  Prompt-cache captures past `F` are refused and deferred to a point at or before `F`.
+  Pins under a steered tail are deferred to the trim.
+- so the next request on the same transcript, at *any* dose or none, reuses everything
+  up to `F` and recomputes from there. Even the same dose recomputes the tail. That is
+  deliberate: sharing steered KV would mean keying it on the dose, which brings back the
+  invalidation this feature exists to avoid. The tail is usually one token.
+
+Without `steer_from`, steering behaves as before: the whole prompt is steered and keyed
+on the dose.
+
+**Continuation scoring** -- `POST /api/extra/score`:
+```json
+{"prompt": "Kiko: hi\nAmelia: hey\n", "continuations": ["Kiko:", "June:", [42, 24551]],
+ "neurons": {"12:4071": 2.0}, "steer_from": "completion"}
+```
+```json
+{"prompt_tokens": 1001, "cached_tokens": 1000, "seconds": 0.022, "continuation_seconds": 0.013,
+ "results": [{"continuation": "Kiko:", "tokens": [42, 24551, 25], "pieces": ["K", "iko", ":"],
+              "logprobs": [-0.0278, -0.0006, -0.0011], "sum": -0.0295}, ...]}
+```
+Returns `log P(continuation | prompt)` per continuation: the summed logprob and one logprob
+per continuation token. All adapter fields work (`lora`, `steer`, `neurons`, `steer_from`,
+`cache_salt`); `head` is ignored. A string continuation is tokenized on its own, without BOS, and
+appended to the prompt's tokens. End the prompt where the tokenizer won't merge across the
+boundary: a trailing `"\n"`, then the name. Token-id arrays are used as given. Up to 256
+continuations.
+
+The prompt goes through the same cache path as a generation with the same prompt and
+profile. That means retained slots, prefix sharing, the prompt cache, and, in
+single-user mode, the live context. It is left behind for reuse. Each continuation is
+evaluated in a scratch sequence that shares the prompt's KV cells. The first
+continuation token is scored from the prompt's last logits, and the rest are batched
+together in one decode (in waves of 8). Scratch KV is removed before the call returns, so
+a generation right after a score call reuses the prompt KV and produces identical output.
+In batch mode, scoring runs as a batched request (it doesn't take the generation lock).
+In single-user mode, continuations are evaluated one after another on the main context.
+
+**Activation readout** -- `POST /api/extra/activations`:
+```json
+{"prompt": "...", "layers": [12, 16], "pool": "last"}
+```
+```json
+{"layers": {"12": [0.013, ...], "16": [...]}, "n_tokens": 812, "n_embd": 4096,
+ "pool": "last", "range": [811, 812], "seconds": 0.21}
+```
+Returns `l_out`, the residual stream at the end of each requested block. This is the point
+`/api/extra/steer/build` measures and where steering is added, so it includes the
+request's own steering. `pool`:
+
+- `"last"` (default): the final prompt token.
+- `"mean"`: mean over all tokens.
+- `"range"` with `"range": [start, end]`: mean over `[start, end)`. Negatives count from the end.
+- `"tokens"`: one vector per token of the range, at most 256.
+
+Layers use control-vector numbering and default to all. It runs in a private,
+short-lived context, so the serving KV is untouched. The prompt is always evaluated from
+scratch (cached KV holds no hidden states). The call is serialized with non-batched work.
+
+`/api/extra/steer/build` also takes `"return_vector": true`. That adds
+`"vectors": {"<layer>": [n_embd floats], ...}` for the layers in the applied band, so a
+client can keep its own copy or compose doses on its side.
+
+**Probe logprobs** -- `"logit_ids"` on completions (batch mode only):
+```json
+{"prompt": "...", "max_tokens": 32, "logit_ids": [40, 1135]}
+```
+Each `completion_logprobs[i]` item gets
+`"logit_ids": [{"token_id": 40, "logprob": -3.2}, ...]`: the logprob of each listed id at
+that generated position, whatever was sampled. These are the same pre-sampler,
+post-steering logprobs as the item's `logprob`. Up to 64 ids. This turns on
+`completion_logprobs` even without `logprobs`. In single-user mode it is ignored, since
+that path has no per-request logprob items.
+
+**Measured** on Meta-Llama-3-8B Q8_0, M3 Ultra (Metal), `--parallelrequests 4
+--paralleltotalcontext 32768`, with `tools/friend-bench/voice_bench.py` (16 neuron doses,
+greedy). The "before" column is the previous build:
+
+| | before | after |
+|---|---|---|
+| TTFT, ~3000-token transcript, dose changed, no `steer_from` | 2369 ms | 2350 ms (full re-prefill, by design) |
+| same, with `steer_from: "completion"` | -- | **42 ms** (the same-dose floor is 42 ms) |
+| 4 requests x 48 tokens, 4 distinct doses, concurrent | 4.01 s | **1.36-1.44 s** |
+| same 4, serial | 3.37 s | 3.34 s |
+| score 5 continuations on the transcript | 19.0 s (5 `prompt_logprobs` requests) | **55 ms** warm |
+
+Single-user mode (`--parallelrequests 1`): TTFT after a dose change is 2.4 s, or about
+115-140 ms with `steer_from`. Scoring 5 continuations takes about 0.3 s, sequentially.
+Correctness:
+
+- `steer_from` with dose 0 equals the plain greedy output.
+- Repeated steered turns are identical.
+- Score matches `prompt_logprobs` to within 0.003 on the 8B.
+- Output after a score call is unchanged, in both modes.
+
+Small print:
+
+- Logprobs (and so near-tie greedy choices) can differ by about 1e-3 between two
+  batch slots holding the same prefix. A slot's KV depends on how its prefill was
+  chunked, and that float noise was already there before these changes. Repeats on
+  the same slot are bit-identical.
+- The steered tail is recomputed on every request, even at an unchanged dose
+  (see the cache rule above).
+
 ### Extracting head files
 
 ```bash
@@ -284,7 +433,9 @@ The intended workflow: take a base model, fine-tune *only* the LM head (and opti
 ### Continuous batching
 
 With `--parallelrequests N` (which turns context shifting off automatically), requests
-are grouped by adapter profile per decode step.
+are grouped by LoRA set and head per decode step. Steering (`steer`/`neurons`) is
+per-sequence inside a decode, so distinct doses batch together (see
+[Partial steering, scoring and readout](#partial-steering-scoring-and-readout)).
 
 `--profile-lanes N` adds N native execution lanes over the same model weights. Each
 lane has independent KV and compute buffers plus context-local adapter/head state;
@@ -383,7 +534,10 @@ parallelism, and beam branching are not advertised by this build.
 - Each adapter kind (LoRA, steering, head) changes greedy output and returns exactly to base output when removed.
 - A copy of the model's own head reproduces base output bit-for-bit.
 - Head-only switches don't trigger prompt reprocessing.
-- Concurrent head-profile requests match serial results; LoRA/steering profiles are grouped and applied one execution profile at a time because llama adapter state is context-local.
+- Concurrent head-profile requests match serial results; LoRA profiles are grouped and applied one execution profile at a time because llama adapter state is context-local.
+- Concurrent requests with four different neuron doses (with and without `steer_from`) give the same greedy output as running them serially, on Metal (Llama-3.2-1B, Llama-3-8B).
+- `steer_from` with dose 0 equals the unsteered output token for token, `steer_from: "prompt"` equals plain whole-prompt steering, and an unsteered request after a steered one on the same transcript gives the original output (batch and single-user).
+- `/api/extra/score` logprobs match `prompt_logprobs` for the same tokens to within 0.007 on the 1B and 0.003 on the 8B (the residual is batch-shape float noise), the single-user and batch paths agree, and a generation after a score call is unchanged.
 
 ### LoRAs on Bonsai models
 
@@ -693,6 +847,10 @@ models:
 ### Smoke tests
 
 `python tools/friend-sync/smoke.py` starts the server against each available test model (Bonsai-1.7B Q1_0, Ternary-Bonsai-1.7B PQ2_0, Qwen3.5-0.8B hybrid) and checks coherence, determinism, blue noise, head swap, steering build, prompt-cache reuse (output must equal a cache-disabled run), GPU-vs-CPU agreement and continuous batching (concurrent must equal serial, through the real batch worker). About a minute; non-zero exit on any failure.
+
+### Voice benchmark
+
+`python tools/friend-bench/voice_bench.py --url http://127.0.0.1:5001 --phases ttft,concur,score,checks --out bench.json` (stdlib only; start the server yourself) measures the persona-voice workload: TTFT after a dose change with and without `steer_from`, distinct-dose concurrency vs serial, `/api/extra/score` vs per-candidate `prompt_logprobs`, and correctness checks. `--no-steer-from` / `--no-score` let the same script measure older builds. The default neuron doses use layers 12-15 and channels below 4000, so use a model with at least 16 layers and `n_embd` > 4000 (e.g. an 8B).
 
 ### Sampler lab
 
