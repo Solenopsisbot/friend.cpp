@@ -838,6 +838,27 @@ models:
 - `--parallelrequests N` needs `--contextsize` large enough for N concurrent requests: the context is split between the slots.
 - koboldcpp's own `--admin --routermode` also hot-swaps models from `.kcpps` configs, if you'd rather not run a proxy.
 
+### Recommended preset for Laguna-S (M3 Ultra / Metal)
+
+For 4–5 concurrent chat personas sharing a 2–6K token transcript with `steer_from` and `/api/extra/score`:
+
+```bash
+python3 koboldcpp.py \
+  --model ~/models/Laguna-S-v2.1-base-Q5_K_M.gguf \
+  --gpulayers 99 --usemmap \
+  --contextsize 8192 --parallelrequests 5 --paralleltotalcontext 40960 \
+  --batchsize 2048 --ubatchsize 2048 \
+  --cache-ram 2048 \
+  --skiplauncher --quiet
+```
+
+- Flash attention is enabled by default on Metal (`--noflashattention` is slower); leave KV at `f16` (`--quantkv q8_0` slows decode and warm TTFT on M3 Ultra) and keep hybrid SWA enabled (`--noswa` adds no speed and 4x's KV footprint on the 36 SWA layers).
+- `--batchsize 2048 --ubatchsize 2048` lifts cold 3K-token prefill from ~839 tok/s to ~1,012 tok/s (~3.05 s cold TTFT) with no decode penalty.
+- `--usemmap` cuts Laguna-S cold load time from ~18.6 s to ~6.3 s with identical steady-state throughput.
+- Omit `--suffix-draft` / `--ngram-draft` when serving 4–5 concurrent streams on MoE models: drafting helps single-stream decode but reduces aggregate concurrent MoE decode throughput.
+- With the batch KV page-ref leak fixed, `--paralleltotalcontext 32768` (for 4 streams) or `40960` (for 5 streams) runs indefinitely with `--cache-ram 2048` enabled.
+- `Meta-Llama-3-8B` GGUFs missing `tokenizer.ggml.pre` now fall back to `llama-bpe` automatically (no `--overridekv` needed).
+
 ## Tools for maintaining the fork
 
 ### Upstream sync
