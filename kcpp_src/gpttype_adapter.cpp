@@ -6681,7 +6681,10 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
             keep.tokens = req.kv_tokens;
             keep.blocks.rebuild(keep.tokens);
             keep.kv_key = req.scope.key;
-            if(!truncated && req.physical_blocks.size() == keep.blocks.hashes.size())
+            // pages are keyed by block hash, and the last (partial) block's hash changes
+            // as tokens are appended, so move them as-is only if the keys still match
+            if(!truncated && req.physical_blocks.size() == keep.blocks.hashes.size() &&
+               req.kv_blocks.hashes == keep.blocks.hashes)
             {
                 keep.physical_blocks = std::move(req.physical_blocks);
             }

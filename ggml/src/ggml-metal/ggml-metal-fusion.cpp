@@ -808,6 +808,12 @@ static bool ggml_metal_fusion_check_amax_scale_f16(
         return false;
     }
 
+    // the kernel maps an all-zero (or NaN) row straight to clamp_min, which only
+    // matches log(m*scale0)*scale1 when both scales are positive
+    if (!(ggml_get_op_params_f32(sc0, 0) > 0.0f) || !(ggml_get_op_params_f32(sc1, 0) > 0.0f)) {
+        return false;
+    }
+
     if (ex->type != GGML_TYPE_F32 || dv->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(ex) || !ggml_is_contiguous(dv) ||
         !ggml_are_same_shape(dv, cur) ||
@@ -909,6 +915,12 @@ static bool ggml_metal_fusion_check_swiglu_amax_scale_f16(
     if (ggml_get_op_params_f32(sc0, 1) != 0.0f ||
         ggml_get_op_params_f32(sc1, 1) != 0.0f ||
         ggml_get_op_params_f32(sc2, 1) != 0.0f) {
+        return false;
+    }
+
+    // the kernel maps an all-zero (or NaN) row straight to clamp_min, which only
+    // matches log(m*scale0)*scale1 when both scales are positive
+    if (!(ggml_get_op_params_f32(sc0, 0) > 0.0f) || !(ggml_get_op_params_f32(sc1, 0) > 0.0f)) {
         return false;
     }
 

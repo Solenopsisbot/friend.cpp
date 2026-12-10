@@ -384,7 +384,8 @@ kernel void kernel_topk_moe_f32(
         for (int i = lane; i < n_expert; i += 32) {
             const float v = logits_row[i];
             const float p = 1.0f / (1.0f + exp(-v));
-            wt[i / 32] = p;
+            // no-bias selection reads wt directly: keep NaN out of it like the other paths
+            wt[i / 32] = (!FC_topk_moe_with_bias && isnan(p)) ? -FLT_MAX : p;
             if (FC_topk_moe_with_bias) {
                 const float s = p + bias[i];
                 sel[i / 32] = isnan(s) ? -FLT_MAX : s;
