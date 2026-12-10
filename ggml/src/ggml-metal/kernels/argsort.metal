@@ -579,3 +579,61 @@ kernel void kernel_amax_scale_f16_f32(
         dst_row[i] = src_row[i] / e;
     }
 }
+
+// fused SWIGLU + build_amax_src1_f16: swiglu(gate, up) -> per-row max|v| -> scale_s -> v / scale_s.
+kernel void kernel_swiglu_amax_scale_f16_f32(
+        constant ggml_metal_kargs_amax_scale_f16 & args,
+        device const float * src0,
+        device const float * src1,
+        device       float * scale_out,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int row = (int) tgpig.x;
+    if (row >= args.nrows) {
+        return;
+    }
+
+    device const float * g_row   = src0 + (int64_t) row * args.ne00;
+    device const float * u_row   = src1 + (int64_t) row * args.ne00;
+    device       float * dst_row = dst  + (int64_t) row * args.ne00;
+
+    float amax = 0.0f;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        const float x0 = g_row[i];
+        const float x1 = u_row[i];
+        const float v  = (x0 / (1.0f + exp(-x0))) * x1;
+        dst_row[i] = v;
+        amax = max(amax, fabs(v));
+    }
+
+    amax = simd_max(amax);
+
+    threadgroup float sh_max[8];
+    if (tiisg == 0) {
+        sh_max[sgitg] = amax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float sh_scale;
+    if (tpitg.x == 0) {
+        const int nsg = (int) ((ntg.x + 31) / 32);
+        float m = sh_max[0];
+        for (int s = 1; s < nsg; ++s) {
+            m = max(m, sh_max[s]);
+        }
+        const float v = m > 0.0f ? ceil(log(m * args.scale0) * args.scale1) : -INFINITY;
+        const float e = exp(clamp(v, args.clamp_min, args.clamp_max) * args.scale2);
+        scale_out[row] = e;
+        sh_scale = e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float e = sh_scale;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        dst_row[i] = dst_row[i] / e;
+    }
+}

@@ -1542,4 +1542,31 @@ typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_t;
+    uint64_t nba1;
+    uint64_t nba2;
+    uint64_t nba3;
+    uint64_t nbb1;
+    uint64_t nbb2;
+    uint64_t nbb3;
+    uint64_t nbc1;
+    uint64_t nbc2;
+    uint64_t nbc3;
+    int32_t  new1;
+    int32_t  new2;
+    int32_t  new3;
+    uint64_t nbw1;
+    uint64_t nbw2;
+    uint64_t nbw3;
+    uint64_t nbd1;
+    uint64_t nbd2;
+    uint64_t nbd3;
+    uint64_t nbn1;
+    uint64_t nbn2;
+    uint64_t nbn3;
+    float    eps;
+} ggml_metal_kargs_add_rms_norm_mul;
+
 #endif // GGML_METAL_IMPL

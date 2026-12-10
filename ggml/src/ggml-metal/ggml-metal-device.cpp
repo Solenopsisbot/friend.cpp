@@ -2062,6 +2062,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_amax_scale_f16(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_swiglu_amax_scale_f16(ggml_metal_library_t lib) {
+    const char * base = "kernel_swiglu_amax_scale_f16_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_rms_norm_mul(ggml_metal_library_t lib, int n_add) {
+    const char * base = (n_add == 2) ? "kernel_add2_rms_norm_mul_f32_4" : "kernel_add_rms_norm_mul_f32_4";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,

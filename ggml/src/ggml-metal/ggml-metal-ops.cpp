@@ -356,6 +356,8 @@ void ggml_metal_op_stats_dump(int n_graphs) {
 }
 
 static int ggml_metal_op_friend_fused(ggml_metal_op_t ctx, int idx);
+static int ggml_metal_op_swiglu_amax_scale_f16(ggml_metal_op_t ctx, int idx);
+static int ggml_metal_op_add_rms_norm_mul(ggml_metal_op_t ctx, int idx, int n_fuse);
 
 // friend.cpp: every barrier site is recorded by line under GGML_METAL_TIMING=2 (the "|L123"
 // marks in the encode-order dump), so unexpected barriers can be traced to their cause
@@ -1210,6 +1212,14 @@ static ggml_metal_glu_fwht_match ggml_metal_op_can_fuse_glu_fwht(ggml_metal_op_t
 static int ggml_metal_op_glu_fwht(ggml_metal_op_t ctx, int idx, const ggml_metal_glu_fwht_match & m);
 
 int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SWIGLU_AMAX_SCALE_F16) {
+            return ggml_metal_op_swiglu_amax_scale_f16(ctx, idx);
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -6021,6 +6031,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
         }
+
+        // Residual ADD (+ ADD) + RMS_NORM + MUL (emits both residual sum and normed output)
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_RMS_NORM_MUL) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_add_rms_norm_mul(ctx, idx, n_fuse);
+        }
     }
     if (ctx->use_fusion() && ggml_metal_op_can_fuse_fwht_signed(ctx, idx)) {
         return ggml_metal_op_fwht_signed(ctx, idx);
@@ -7863,6 +7879,144 @@ int ggml_metal_op_amax_scale_f16(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: AMAX_SCALE_F16\n", __func__);
+    }
+
+    return n_fuse;
+}
+
+static int ggml_metal_op_swiglu_amax_scale_f16(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_SWIGLU_AMAX_SCALE_F16) {
+        return 1;
+    }
+
+    ggml_tensor * glu = ctx->node(idx + 0);
+    ggml_tensor * sc0 = ctx->node(idx + 3);
+    ggml_tensor * sc1 = ctx->node(idx + 5);
+    ggml_tensor * clp = ctx->node(idx + 7);
+    ggml_tensor * sc2 = ctx->node(idx + 8);
+    ggml_tensor * ex  = ctx->node(idx + 9);
+    ggml_tensor * dv  = ctx->node(idx + 10);
+
+    const int64_t ne00  = glu->ne[0];
+    const int64_t nrows = ggml_nrows(glu);
+
+    if (nrows > 0) {
+        ggml_metal_kargs_amax_scale_f16 args = {
+            /*.ne00      =*/ (int32_t) ne00,
+            /*.nrows     =*/ (int32_t) nrows,
+            /*.scale0    =*/ ggml_get_op_params_f32(sc0, 0),
+            /*.scale1    =*/ ggml_get_op_params_f32(sc1, 0),
+            /*.clamp_min =*/ ggml_get_op_params_f32(clp, 0),
+            /*.clamp_max =*/ ggml_get_op_params_f32(clp, 1),
+            /*.scale2    =*/ ggml_get_op_params_f32(sc2, 0),
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_swiglu_amax_scale_f16(lib);
+
+        const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+        int nth = 128;
+        if (ne00 <= 32) {
+            nth = 32;
+        } else if (ne00 <= 64) {
+            nth = 64;
+        }
+        nth = std::min(nth, max_th);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(glu->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(glu->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ex),          3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dv),          4);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) nrows, 1, 1, nth, 1, 1);
+    }
+
+    ctx->count_fusions(fusion);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: SWIGLU_AMAX_SCALE_F16\n", __func__);
+    }
+
+    return n_fuse;
+}
+
+static int ggml_metal_op_add_rms_norm_mul(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int n_add = n_fuse - 2;
+    GGML_ASSERT(n_add == 1 || n_add == 2);
+
+    ggml_tensor * add1 = ctx->node(idx + 0);
+    ggml_tensor * add2 = (n_add == 2) ? ctx->node(idx + 1) : add1;
+    ggml_tensor * norm = ctx->node(idx + n_add);
+    ggml_tensor * mul  = ctx->node(idx + n_add + 1);
+
+    ggml_tensor * a = add1->src[0];
+    ggml_tensor * b = add1->src[1];
+    ggml_tensor * c = (n_add == 2) ? ((add2->src[0] == add1) ? add2->src[1] : add2->src[0]) : a;
+    ggml_tensor * w = mul->src[1];
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    ggml_metal_kargs_add_rms_norm_mul args = {
+        /*.ne00   =*/ (int32_t) add2->ne[0],
+        /*.ne00_t =*/ (int32_t) (add2->ne[0] / 4),
+        /*.nba1   =*/ a->nb[1],
+        /*.nba2   =*/ a->nb[2],
+        /*.nba3   =*/ a->nb[3],
+        /*.nbb1   =*/ b->nb[1],
+        /*.nbb2   =*/ b->nb[2],
+        /*.nbb3   =*/ b->nb[3],
+        /*.nbc1   =*/ c->nb[1],
+        /*.nbc2   =*/ c->nb[2],
+        /*.nbc3   =*/ c->nb[3],
+        /*.new1   =*/ (int32_t) w->ne[1],
+        /*.new2   =*/ (int32_t) w->ne[2],
+        /*.new3   =*/ (int32_t) w->ne[3],
+        /*.nbw1   =*/ w->nb[1],
+        /*.nbw2   =*/ w->nb[2],
+        /*.nbw3   =*/ w->nb[3],
+        /*.nbd1   =*/ add2->nb[1],
+        /*.nbd2   =*/ add2->nb[2],
+        /*.nbd3   =*/ add2->nb[3],
+        /*.nbn1   =*/ mul->nb[1],
+        /*.nbn2   =*/ mul->nb[2],
+        /*.nbn3   =*/ mul->nb[3],
+        /*.eps    =*/ eps,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_add_rms_norm_mul(lib, n_add);
+
+    int nth = 32;
+    const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+    while (nth < args.ne00_t && nth < max_th) {
+        nth *= 2;
+    }
+    nth = std::min(nth, max_th);
+    nth = std::min(nth, (args.ne00_t + 31) / 32 * 32);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),    1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),    2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),    3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),    4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add2), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),  6);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, add2->ne[1], add2->ne[2], add2->ne[3], nth, 1, 1);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: ADDx%d + RMS_NORM + MUL\n", __func__, n_add);
     }
 
     return n_fuse;
