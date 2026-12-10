@@ -140,6 +140,113 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    // friend.cpp: cache of the most recent MUL_MAT_ID (htpe, hids) map so consecutive
+    // MUL_MAT_ID ops on the same routing ids (e.g. up_exps + gate_exps + down_exps) reuse
+    // the map without re-running kernel_mul_mm_id_map0 or inserting a pipeline barrier.
+    struct mmid_map_cache {
+        bool                  valid      = false;
+        const ggml_tensor *   owner_op   = nullptr;
+        ggml_backend_buffer_t owner_buf  = nullptr;
+        uint64_t              scratch_p0 = 0;
+        uint64_t              scratch_p1 = 0;
+        ggml_backend_buffer_t src2_buf   = nullptr;
+        uint64_t              src2_p0    = 0;
+        uint64_t              src2_p1    = 0;
+        ggml_metal_buffer_id  bid_tpe    = { nullptr, 0 };
+        ggml_metal_buffer_id  bid_ids    = { nullptr, 0 };
+        int32_t               ne02       = 0;
+        int32_t               ne20       = 0;
+        int32_t               ne21       = 0;
+        uint64_t              nb21       = 0;
+        int                   ntile      = 0;
+    } mmid_map;
+
+    bool can_reuse_mmid_map(const ggml_tensor * op, int ntile) const {
+        if (!mmid_map.valid || mmid_map.owner_op == nullptr || mmid_map.owner_op == op) {
+            return false;
+        }
+        const ggml_tensor * src2 = op->src[2];
+        const ggml_tensor * base_s2 = src2->view_src ? src2->view_src : src2;
+        if (!base_s2->buffer || base_s2->buffer != mmid_map.src2_buf) {
+            return false;
+        }
+        if ((uint64_t) src2->data != mmid_map.src2_p0 ||
+            op->src[0]->ne[2] != mmid_map.ne02 ||
+            src2->ne[0] != mmid_map.ne20 ||
+            src2->ne[1] != mmid_map.ne21 ||
+            src2->nb[1] != mmid_map.nb21 ||
+            ntile != mmid_map.ntile) {
+            return false;
+        }
+        const ggml_tensor * base_op = op->view_src ? op->view_src : op;
+        if (!base_op->buffer) {
+            return false;
+        }
+        const uint64_t op_p0 = (uint64_t) op->data;
+        const uint64_t op_p1 = op_p0 + ggml_nbytes(op);
+        if (base_op->buffer == mmid_map.owner_buf && op_p0 < mmid_map.scratch_p1 && op_p1 > mmid_map.scratch_p0) {
+            return false;
+        }
+        if (base_op->buffer == mmid_map.src2_buf && op_p0 < mmid_map.src2_p1 && op_p1 > mmid_map.src2_p0) {
+            return false;
+        }
+        return true;
+    }
+
+    void save_mmid_map(
+            const ggml_tensor * op,
+            ggml_metal_buffer_id bid_tpe,
+            ggml_metal_buffer_id bid_ids,
+            size_t scratch_bytes,
+            int ntile) {
+        const ggml_tensor * base_op = op->view_src ? op->view_src : op;
+        const ggml_tensor * src2    = op->src[2];
+        const ggml_tensor * base_s2 = src2->view_src ? src2->view_src : src2;
+        if (!base_op->buffer || !base_s2->buffer) {
+            mmid_map.valid = false;
+            return;
+        }
+        mmid_map.valid      = true;
+        mmid_map.owner_op   = op;
+        mmid_map.owner_buf  = base_op->buffer;
+        mmid_map.scratch_p0 = (uint64_t) op->data + ggml_nbytes(op);
+        mmid_map.scratch_p1 = mmid_map.scratch_p0 + scratch_bytes;
+        mmid_map.src2_buf   = base_s2->buffer;
+        mmid_map.src2_p0    = (uint64_t) src2->data;
+        mmid_map.src2_p1    = mmid_map.src2_p0 + ggml_nbytes(src2);
+        mmid_map.bid_tpe    = bid_tpe;
+        mmid_map.bid_ids    = bid_ids;
+        mmid_map.ne02       = (int32_t) op->src[0]->ne[2];
+        mmid_map.ne20       = (int32_t) src2->ne[0];
+        mmid_map.ne21       = (int32_t) src2->ne[1];
+        mmid_map.nb21       = src2->nb[1];
+        mmid_map.ntile      = ntile;
+    }
+
+    void invalidate_mmid_map_for_node(const ggml_tensor * node) {
+        if (!mmid_map.valid || node == mmid_map.owner_op) {
+            return;
+        }
+        if (ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return;
+        }
+        if (node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD) {
+            mmid_map.valid = false;
+            return;
+        }
+        const ggml_tensor * base = node->view_src ? node->view_src : node;
+        if (!base->buffer) {
+            mmid_map.valid = false;
+            return;
+        }
+        const uint64_t p0 = (uint64_t) base->data;
+        const uint64_t p1 = p0 + ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
+        if ((base->buffer == mmid_map.owner_buf && p0 < mmid_map.scratch_p1 && p1 > mmid_map.scratch_p0) ||
+            (base->buffer == mmid_map.src2_buf  && p0 < mmid_map.src2_p1    && p1 > mmid_map.src2_p0)) {
+            mmid_map.valid = false;
+        }
+    }
+
 private:
     ggml_cgraph * gf;
 
@@ -710,6 +817,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
     if (idx + res > ctx->n_nodes()) {
         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
                 "https://github.com/ggml-org/llama.cpp/pull/14849");
+    }
+
+    for (int i = 0; i < res; ++i) {
+        ctx->invalidate_mmid_map_for_node(ctx->node(idx + i));
     }
 
     if (ctx->use_capture) {
@@ -4453,15 +4564,61 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
 // upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map0: the full tiles
 // over all entries plus at most one partial tile per expert
-static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
+static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op, int ntile = 32) {
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     const int64_t n_rows = ne20*ne21;
-    const int64_t tiles  = (n_rows + 31)/32 + (ne02 < n_rows ? ne02 : n_rows) - 1;
+    const int64_t tiles  = (n_rows + ntile - 1)/ntile + (ne02 < n_rows ? ne02 : n_rows) - 1;
 
     return n_rows < tiles ? n_rows : tiles;
+}
+
+static bool ggml_metal_op_mul_mat_id_use_small_tile(const ggml_tensor * op) {
+    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
+    const int64_t ne21 = op->src[2]->ne[1]; // n_tokens
+
+    // Use NTILE=8 grouped MMA whenever T < 32 (where mul_mm_id isn't used), and also for
+    // larger-expert MoEs up to T < 128 while avg tokens/expert <= 4 (where 32-col mul_mm_id
+    // tiles are mostly padding).
+    return ne21 < 32 || (ne21 < 128 && ne20 * ne21 <= 4 * ne02);
+}
+
+static bool ggml_metal_op_mul_mat_id_use_grouped_mv(const ggml_tensor * op, bool has_simdgroup_mm, size_t max_tg_mem) {
+    if (!has_simdgroup_mm) {
+        return false;
+    }
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne02 = src0->ne[2]; // n_expert
+    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
+    const int64_t ne21 = op->src[2]->ne[1]; // n_tokens
+    const ggml_type t0 = src0->type;
+    const ggml_type t1 = src1->type;
+
+    if (t1 != GGML_TYPE_F32 || (t0 != GGML_TYPE_Q5_K && t0 != GGML_TYPE_Q6_K)) {
+        return false;
+    }
+    if (ne00 < 64 || ne00 % 64 != 0 || src0->nb[0] != ggml_type_size(t0)) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || src1->nb[2] % 16 != 0) {
+        return false;
+    }
+    if (ne21 < 5 || !ggml_metal_op_mul_mat_id_use_small_tile(op) || ne02 <= 0 || ne02 > 1024) {
+        return false;
+    }
+    switch (ne20) {
+        case 1: case 2: case 4: case 5: case 6: case 8: case 9: case 10: case 16: case 22:
+            break;
+        default:
+            return false;
+    }
+    const size_t smem = GGML_PAD(2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t), 16);
+    return smem <= max_tg_mem;
 }
 
 // scratch for the Q1_0 word-parallel verify path: int8 activation bit-planes, one
@@ -4485,9 +4642,10 @@ size_t ggml_metal_op_mul_mat_extra_q1_0_planes(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    // row map of kernel_mul_mm_id: total tile count + one
+    // row map of kernel_mul_mm_id / grouped mul_mv_id: total tile count + one
     // (expert, first entry, valid rows) descriptor per tile
-    const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op);
+    const int ntile = ggml_metal_op_mul_mat_id_use_small_tile(op) ? 8 : 32;
+    const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op, ntile);
 
     return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
 }
@@ -4538,24 +4696,31 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     const uint32_t r2 = 1;
     const uint32_t r3 = 1;
 
-    if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
-        // some Metal matrix data types require aligned pointers
-        // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
-        //switch (op->src[0]->type) {
-        //    case GGML_TYPE_F32:  GGML_ASSERT(nb01 % 16 == 0); break;
-        //    case GGML_TYPE_F16:  GGML_ASSERT(nb01 % 8  == 0); break;
-        //    case GGML_TYPE_BF16: GGML_ASSERT(nb01 % 8  == 0); break;
-        //    default: break;
-        //}
+    const bool use_grouped_mv = ggml_metal_op_mul_mat_id_use_grouped_mv(op, props_dev->has_simdgroup_mm, props_dev->max_theadgroup_memory_size);
+    const bool use_mm         = !use_grouped_mv && ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
 
-        // extra buffers for intermediate id mapping
-        ggml_metal_buffer_id bid_tpe = bid_dst;
-        bid_tpe.offs += ggml_nbytes(op);
+    if (use_grouped_mv || use_mm) {
+        const int ntile = use_grouped_mv ? 8 : 32;
 
-        ggml_metal_buffer_id bid_ids = bid_tpe;
-        bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
+        ggml_metal_buffer_id bid_tpe;
+        ggml_metal_buffer_id bid_ids;
 
-        {
+        const bool reuse_map = ctx->can_reuse_mmid_map(op, ntile);
+
+        if (reuse_map) {
+            bid_tpe = ctx->mmid_map.bid_tpe;
+            bid_ids = ctx->mmid_map.bid_ids;
+        } else {
+            const size_t extra_tpe = ggml_metal_op_mul_mat_id_extra_tpe(op);
+            const size_t extra_ids = ggml_metal_op_mul_mat_id_extra_ids(op);
+
+            // extra buffers for intermediate id mapping
+            bid_tpe = bid_dst;
+            bid_tpe.offs += ggml_nbytes(op);
+
+            bid_ids = bid_tpe;
+            bid_ids.offs += extra_tpe;
+
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne10,
                 ne11, // n_expert_used (bcast)
@@ -4566,7 +4731,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 nb21,
             };
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, ntile);
 
             const size_t smem = pipeline.smem;
 
@@ -4583,9 +4748,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
+
+            ctx->save_mmid_map(op, bid_tpe, bid_ids, extra_tpe + extra_ids, ntile);
         }
 
-        // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
+        // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id / mul_mv_mma_id writes
         {
             ggml_metal_kargs_mul_mm_id_zero args = {
                 /*.ne0  =*/ ne0,
@@ -4604,10 +4771,15 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
         }
 
-        // this barrier is always needed because the next kernel has to wait for the id maps to be computed
-        ggml_metal_op_concurrency_reset(ctx);
+        if (!reuse_map) {
+            // this barrier is needed so the matmul kernel waits for the newly computed id maps
+            ggml_metal_op_concurrency_reset(ctx);
+        } else if (ctx->mem_ranges) {
+            // keep owner_op's scratch buffer protected from concurrent writes while op reads it
+            ggml_mem_ranges_add_read(ctx->mem_ranges, ctx->mmid_map.owner_op);
+        }
 
-        {
+        if (use_mm) {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
 
             ggml_metal_kargs_mul_mm_id args = {
@@ -4642,9 +4814,61 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, 32);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+        } else {
+            const int np = ne00 / 64;
+            int nt  = (op->src[0]->type == GGML_TYPE_Q6_K && ne01 >= 32) ? 4 : (ne01 >= 16 ? 2 : 1);
+            int nsg = (op->src[0]->type == GGML_TYPE_Q5_K && ne01 > 1024) ? 1 : 2;
+            while (nsg > 1 && np < nsg) {
+                nsg /= 2;
+            }
+            while (nsg > 1 && (size_t) nsg * nt * 64 * sizeof(float) > props_dev->max_theadgroup_memory_size) {
+                nsg /= 2;
+            }
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_mma(lib, op, nsg, nt);
+            while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg * 32) {
+                nsg /= 2;
+                pipeline = ggml_metal_library_get_pipeline_mul_mv_id_mma(lib, op, nsg, nt);
+            }
+
+            ggml_metal_kargs_mul_mv_id args = {
+                /*.nei0 =*/ ne20,
+                /*.nei1 =*/ ne21,
+                /*.nbi1 =*/ nb21,
+                /*.ne00 =*/ ne00,
+                /*.ne01 =*/ ne01,
+                /*.ne02 =*/ ne02,
+                /*.nb00 =*/ nb00,
+                /*.nb01 =*/ nb01,
+                /*.nb02 =*/ nb02,
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
+                /*.ne13 =*/ ne13,
+                /*.nb10 =*/ nb10,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.ne0  =*/ ne0,
+                /*.ne1  =*/ ne1,
+                /*.nb1  =*/ nb1,
+                /*.nr0  =*/ pipeline.nr0,
+            };
+
+            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, 8);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  4);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  5);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, 1, max_tiles, 32, nsg, 1);
         }
     } else {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
