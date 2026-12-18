@@ -7088,6 +7088,64 @@ static bool friend_batch_recurrent()
     return llama_model_is_recurrent(mdl) || llama_model_is_hybrid(mdl);
 }
 
+// friend.cpp (X36): can the KV of `seq`, cut back to its first `keep` positions, stand in
+// for those `keep` prompt tokens?
+//
+// Not always, on a model with sliding-window attention (Laguna: 3 layers in 4, window 512).
+// llama keeps the window layers in a second, small cache (llama_kv_cache_iswa: 2688 cells
+// next to 8448 with our flags) that holds only a sequence's most recent positions: a cell
+// that has fallen out of the window is handed to the next token that needs one. The token
+// record (current_context_tokens, a retained slot's tokens, a prompt-cache entry) still
+// lists every position, and the full-attention layers do still have them all, so a common
+// prefix looks reusable when the window layers have nothing left below the cut.
+//
+// Decoding on from such a cut gives the next n_swa tokens a window with a hole in it. When
+// the prompt is a prefix of what the context held (so only its last token is decoded again,
+// for its logits) that token gets no window at all: the full-attention layers see the whole
+// prompt and the window layers see one token. The numbers that come out look plausible and
+// are wrong (0.0003 for 0.89 in X36), and they stay wrong, because the damaged KV is what
+// the next request reuses and what the prompt cache snapshots.
+//
+// The token at position `keep` attends, in the window layers, to [keep - (n_swa - 1), keep).
+// All of it must still be cached. llama_memory_seq_pos_min is the window cache's lowest
+// position for the sequence, and the cache is contiguous from there up to pos_max.
+//
+// When this says no, read the prompt from the start. There is no exact partial repair:
+// replaying a stretch before the cut recomputes the full-attention layers' cells for that
+// stretch from window layers that were themselves short of context. (gpttype_generate does
+// replay 2 windows, and calls it approximate. A score is a measurement, so it stays exact.)
+static bool friend_swa_window_cached(llama_context * ctx, llama_seq_id seq, size_t keep)
+{
+    if(keep == 0 || !ctx)
+    {
+        return true;
+    }
+    const llama_model * mdl = llama_get_model(ctx);
+    const llama_pos n_swa = llama_model_n_swa(mdl);
+    if(n_swa <= 0)
+    {
+        return true;
+    }
+    const llama_pos cut = (llama_pos) keep;
+    llama_pos need = 0; // the lowest position the token at `cut` attends to in a window layer
+    switch(mdl->hparams.swa_type)
+    {
+        case LLAMA_SWA_TYPE_NONE:      return true;
+        case LLAMA_SWA_TYPE_STANDARD:  need = cut - (n_swa - 1); break;
+        case LLAMA_SWA_TYPE_CHUNKED:   need = (cut / n_swa) * n_swa; break;
+        case LLAMA_SWA_TYPE_SYMMETRIC: need = cut - n_swa / 2; break;
+    }
+    need = std::max<llama_pos>(0, need);
+    if(need >= cut)
+    {
+        return true; // a chunk starts exactly at the cut: nothing below it is looked at
+    }
+    llama_memory_t mem = llama_get_memory(ctx);
+    const llama_pos pos_min = llama_memory_seq_pos_min(mem, seq);
+    const llama_pos pos_max = llama_memory_seq_pos_max(mem, seq);
+    return pos_min >= 0 && pos_min <= need && pos_max >= cut - 1;
+}
+
 // How many prompt tokens `have` (the KV content of some sequence) can serve. Always leaves
 // at least one prompt token to decode, since the request needs fresh logits.
 static size_t friend_batch_usable(const std::vector<llama_token> & have, const std::vector<llama_token> & prompt, bool recurrent)
@@ -7193,6 +7251,8 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
     {
         own_len = friend_batch_usable(own.tokens, req.prompt_tokens, recurrent);
         if(own_len > limit) own_len = recurrent ? 0 : limit; // a recurrent state can't be cut
+        // friend.cpp (X36): the sliding-window layers may no longer hold what precedes the cut
+        if(!recurrent && !friend_swa_window_cached(batch_context(), slot, own_len)) own_len = 0;
     }
 
     // attention models: any other sequence's KV can be shared (unified cells, no copy)
@@ -7210,7 +7270,8 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
                 size_t l = friend_batch_block_usable(other->kv_tokens, req.prompt_tokens);
                 l = std::min({l, other->scope.limit, limit});
                 l -= l % friend_kv::block_table::block_tokens;
-                if(l > src_len) { src_len = l; src_seq = other->slot; src_tokens = &other->kv_tokens; }
+                // friend.cpp (X36): seq_cp shares the cells that exist; the window layers' may not
+                if(l > src_len && friend_swa_window_cached(batch_context(), other->slot, l)) { src_len = l; src_seq = other->slot; src_tokens = &other->kv_tokens; }
             }
         }
         for(int s2 = 1; s2 < (int) batch_retained_for().size(); ++s2)
@@ -7220,7 +7281,7 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
                 size_t l = friend_batch_block_usable(batch_retained_for()[s2].tokens, req.prompt_tokens);
                 l = std::min(l, limit);
                 l -= l % friend_kv::block_table::block_tokens;
-                if(l > src_len) { src_len = l; src_seq = s2; src_tokens = &batch_retained_for()[s2].tokens; }
+                if(l > src_len && friend_swa_window_cached(batch_context(), s2, l)) { src_len = l; src_seq = s2; src_tokens = &batch_retained_for()[s2].tokens; } // X36
             }
         }
     }
@@ -7286,7 +7347,17 @@ static int batch_seed_slot_locked(BatchGenerateRequest & req, int slot)
         if(restored_bytes != 0 &&
            (recurrent || llama_memory_seq_rm(mem, slot, (llama_pos) m.usable, -1)))
         {
-            reused = m.usable;
+            // friend.cpp (X36): a snapshot holds the sliding-window layers only for the end of
+            // what it recorded, so one that is cut far back can't be used (known only once it
+            // is loaded). The slot is emptied below and the prompt is read from the start.
+            if(recurrent || friend_swa_window_cached(batch_context(), slot, m.usable))
+            {
+                reused = m.usable;
+            }
+            else if(!is_quiet)
+            {
+                printf("\n[Batch slot %d: prompt-cache entry lacks the sliding window before token %zu, reading the prompt from the start]", slot, m.usable);
+            }
         }
     }
     if(reused == 0)
@@ -12458,6 +12529,22 @@ static std::string friend_score_legacy(const nlohmann::json & req_json, const fr
     keep = recurrent ? (friend_cache::is_prefix(live, embd_int) ? keep : 0) : friend_cache::lcp(live, embd_int);
     if(keep > (size_t) P - 1) keep = recurrent ? 0 : (size_t) P - 1;
     if(keep > friend_active_scope.limit) keep = recurrent ? 0 : friend_active_scope.limit; // steered from there on
+    // friend.cpp (X36): the token record says these `keep` tokens are in the KV, but on a
+    // sliding-window model the window layers may have let go of what precedes the cut (see
+    // friend_swa_window_cached). This check was missing here (gpttype_generate has had its
+    // own): scoring a prompt that was a prefix of a longer context decoded its last token
+    // with no window at all, and every later score under that prefix reused the damage.
+    bool window_reread = false;
+    if(!recurrent && !friend_swa_window_cached(llama_ctx_v4, 0, keep))
+    {
+        if(!is_quiet)
+        {
+            printf("\n[Score: the sliding-window cache no longer covers the %d tokens before token %zu (it starts at %d), reading the prompt from the start]\n",
+                   (int) llama_model_n_swa(mdl), keep, (int) llama_memory_seq_pos_min(mem, 0));
+        }
+        window_reread = true;
+        keep = 0;
+    }
     bool ok = llama_memory_seq_rm(mem, 0, (llama_pos) keep, -1) &&
               (!draft_ctx || llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, (llama_pos) keep, -1));
     if(!ok)
@@ -12511,6 +12598,7 @@ static std::string friend_score_legacy(const nlohmann::json & req_json, const fr
     out["results"] = friend_score_results_json(texts, conts, lps);
     out["prompt_tokens"] = P;
     out["cached_tokens"] = keep;
+    if(window_reread) out["window_reread"] = true; // X36: cached_tokens is 0 for this reason, not for a cache miss
     out["continuation_seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
     out["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
