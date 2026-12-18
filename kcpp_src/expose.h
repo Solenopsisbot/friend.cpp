@@ -205,9 +205,11 @@ struct generation_inputs
     // -1 uses the server flag, 0 disables it for this request.
     const int friend_draft_max = -1;
     // friend.cpp: comma separated token ids whose logprobs are reported at every generated
-    // position (batch path only), e.g. "40,1135". Empty/null disables. Must stay last so the
-    // ctypes mirror in koboldcpp.py only ever grows at the end.
+    // position (batch path only), e.g. "40,1135". Empty/null disables.
+    // From here on, new fields go at the end: the ctypes mirror in koboldcpp.py must match.
     const char * logit_ids = nullptr;
+    // friend.cpp: negative_prompt is the complete CFG comparison prompt, not a prefix for `prompt`
+    const bool negative_prompt_full = false;
 };
 struct generation_outputs
 {

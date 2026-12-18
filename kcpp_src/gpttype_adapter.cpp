@@ -10443,9 +10443,25 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
         //prepare negative prompt
         if(negative_prompt!="" && inputs.guidance_scale!=1.0f)
         {
-            TokenizeString(negative_prompt+"\n", negprompt_tokens, file_format, add_bos_token);
+            if(inputs.negative_prompt_full)
+            {
+                // friend.cpp: the caller wrote the whole comparison prompt (say, the same chat
+                // without its character sheets). Used as is: nothing is glued after it, and it
+                // takes no room from the real prompt. Keeps the end if it doesn't fit.
+                TokenizeString(negative_prompt, guidance_embd, file_format, add_bos_token);
+                const int room = nctx - kcpp_data->n_predict - 4;
+                if(room > 0 && (int) guidance_embd.size() > room)
+                {
+                    guidance_embd.erase(guidance_embd.begin(), guidance_embd.end() - room);
+                }
+            }
+            else
+            {
+                TokenizeString(negative_prompt+"\n", negprompt_tokens, file_format, add_bos_token);
+            }
         }
     }
+    const bool use_guidance = guidance_ctx && inputs.guidance_scale!=1.0f && (negprompt_tokens.size()>0 || guidance_embd.size()>0);
 
     AppendDedicatedMemoryAndNegativePrompt(embd_inp, embd_inp_mem, negprompt_tokens, kcpp_data->n_predict, nctx);
 
@@ -10470,27 +10486,37 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
     }
 
     //prepare negative prompt
-    if(guidance_ctx && negprompt_tokens.size()>0 && inputs.guidance_scale!=1.0f)
+    if(use_guidance)
     {
-        guidance_embd = embd_inp; //clone main prompt
-        std::vector<int> bos;
-        TokenizeString("", bos, file_format, add_bos_token);
-        if (bos.size()>0 && !guidance_embd.empty() && bos[0]==guidance_embd[0]) {
-            guidance_embd.erase(guidance_embd.begin());
-        }
+        if(!inputs.negative_prompt_full)
+        {
+            guidance_embd = embd_inp; //clone main prompt
+            std::vector<int> bos;
+            TokenizeString("", bos, file_format, add_bos_token);
+            if (bos.size()>0 && !guidance_embd.empty() && bos[0]==guidance_embd[0]) {
+                guidance_embd.erase(guidance_embd.begin());
+            }
 
-        // Insert at the beginning of everything. size is already handled
-        guidance_embd.insert(guidance_embd.begin(), negprompt_tokens.begin(), negprompt_tokens.end());
+            // Insert at the beginning of everything. size is already handled
+            guidance_embd.insert(guidance_embd.begin(), negprompt_tokens.begin(), negprompt_tokens.end());
+        }
 
         //eval the guidance prompt
         printf("\nPreparing Negative Prompt (%zu tokens)", guidance_embd.size());
-        kcpp_embd_batch batch = kcpp_embd_batch(guidance_embd, 0, use_mrope, false);
-        auto er = llama_decode(guidance_ctx, batch.batch);
-        if(er!=0)
+        // friend.cpp: in n_batch pieces; one oversized decode aborts
+        const int guidance_batch = llama_n_batch(guidance_ctx);
+        while(guidance_n_past < (int) guidance_embd.size())
         {
-            printf("\nProcess Negative Prompt Failed! (code:%d)\n",er);
+            const int n = std::min(guidance_batch, (int) guidance_embd.size() - guidance_n_past);
+            std::vector<int> piece(guidance_embd.begin() + guidance_n_past, guidance_embd.begin() + guidance_n_past + n);
+            kcpp_embd_batch batch = kcpp_embd_batch(piece, guidance_n_past, use_mrope, false);
+            auto er = llama_decode(guidance_ctx, batch.batch);
+            if(er!=0)
+            {
+                printf("\nProcess Negative Prompt Failed! (code:%d)\n",er);
+            }
+            guidance_n_past += n;
         }
-        guidance_n_past += guidance_embd.size();
     }
 
     // Keep the full prepared prompt length before fast-forwarding removes its cached prefix.
@@ -11060,7 +11086,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
             }
             else if(file_format == FileFormat::GGUF_GENERIC)
             {
-                if(guidance_ctx && negprompt_tokens.size()>0 && inputs.guidance_scale!=1.0f && embd.size()==1 && startedsampling)
+                if(use_guidance && embd.size()==1 && startedsampling)
                 {
                     //eval for negative prompt
                     kcpp_embd_batch gbatch = kcpp_embd_batch(embd, guidance_n_past, use_mrope, false);
@@ -11472,7 +11498,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
                 }
 
-                if(file_format == FileFormat::GGUF_GENERIC && guidance_ctx && negprompt_tokens.size()>0 && inputs.guidance_scale!=1.0f)
+                if(file_format == FileFormat::GGUF_GENERIC && use_guidance)
                 {
                     sample_guidance(llama_ctx_v4, guidance_ctx, n_vocab, inputs.guidance_scale);
                 }

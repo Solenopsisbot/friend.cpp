@@ -476,7 +476,8 @@ class generation_inputs(ctypes.Structure):
                 ("prompt_logprobs", ctypes.c_int),
                 ("disaggregated_prefill", ctypes.c_bool),
                 ("friend_draft_max", ctypes.c_int),
-                ("logit_ids", ctypes.c_char_p)]
+                ("logit_ids", ctypes.c_char_p),
+                ("negative_prompt_full", ctypes.c_bool)]
 
 class generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -2938,6 +2939,7 @@ def generate(genparams, stream_flag=False):
     inputs.memory = memory.encode("UTF-8")
     inputs.negative_prompt = negative_prompt.encode("UTF-8")
     inputs.guidance_scale = guidance_scale
+    inputs.negative_prompt_full = bool(genparams.get('negative_prompt_full', False)) # friend.cpp
 
     images = images[-images_max:]
     inputs.images_len = len(images)
