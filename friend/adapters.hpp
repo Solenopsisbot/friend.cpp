@@ -15,6 +15,19 @@
 // So `profile::kv_key` covers LoRA + cvec + neurons only, and caches must key on it; the head is
 // tracked separately in `profile::head_key`.
 //
+// Steering (cvecs + neuron doses) is applied per *sequence* (llama_set_seq_cvec), not per
+// context: requests that differ only in steering share a decode, and a dose change is a
+// table write instead of a scheduler re-reserve. `profile::lora_key` is therefore the part
+// that still forces one-profile-per-decode (LoRA is context-wide in llama), and
+// `profile::steer_key` the part that rides along per sequence.
+//
+// steer_from ("F <n>"): apply the steering only to positions >= n of the sequence (n < 0
+// counts back from the end of the prompt; -1 = the last prompt token, so every generated
+// token is sampled from steered logits). Positions before it are evaluated exactly as the
+// unsteered profile would (llama_seq_cvec adds a literal 0.0f there), so that prompt KV is
+// keyed and cached under `base_kv_key` -- the same key a request without steering uses --
+// and survives dose changes. See kv_scope below for the cache rules.
+//
 // Wire format (built by koboldcpp.py, which validates names first):
 //   pools : one entry per line, fields separated by '\t'
 //           lora: "name\tpath\tdefault_scale"   (default_scale 0 = off unless requested)
@@ -26,6 +39,8 @@
 //           "L <name> <scale>"   LoRA
 //           "C <name> <strength>" control vector
 //           "H <name>"           head
+//           "F <n>"              steer_from: steer only positions >= n (n < 0: from the end
+//                                of the prompt). Not part of any key, see kv_scope.
 //           "N <layer> <neuron> <dose>"  neuron steering: add `dose` to residual-stream
 //                                channel `neuron` (0..n_embd-1) at the output of block
 //                                `layer` (1..n_layer-1, control-vector numbering; block 0
@@ -100,10 +115,18 @@ struct profile {
     std::vector<neuron_dose> neurons;         // sorted by (layer, neuron), merged, non-zero only
     int head = -1;                            // pool index, -1 = model's own head
 
+    bool has_steer_from = false;              // friend.cpp: "F" entry present
+    int32_t steer_from = 0;                   // as given; resolve with kv_scope()
+
     std::string cache_salt; // SHA-256 namespace supplied by the request
     std::string execution_key; // adapter identity without cache namespace
     std::string kv_key;   // canonical LoRA+cvec identity; "" = plain base model
     std::string head_key; // "" = base head
+    std::string lora_key;    // LoRA part of execution_key: what still needs a decode of its own
+    std::string steer_key;   // cvec + neuron part: bound per sequence, batches freely
+    std::string base_kv_key; // kv_key without the steering: identity of unsteered positions
+
+    bool steered() const { return !cvecs.empty() || !neurons.empty(); }
 
     // human-readable for logs
     std::string describe() const {
@@ -126,7 +149,8 @@ struct registry {
 
     // what is currently applied to each context, so switching to the same profile is free
     std::map<const llama_context *, std::string> applied_lora;
-    std::map<const llama_context *, std::string> applied_cvec;
+    std::map<const llama_context *, std::string> applied_cvec; // context-wide vector (legacy; kept empty)
+    std::map<std::pair<const llama_context *, llama_seq_id>, std::string> applied_seq; // bind_seq state
 };
 
 inline registry & reg() {
@@ -336,17 +360,56 @@ inline void finalize(profile & p) {
         v.swap(merged);
     }
 
-    std::string k;
+    std::string lk, sk;
     for (const auto & [i, s] : p.loras) {
-        k += "L:" + r.loras[i].name + "#" + r.loras[i].ident + "@" + fmt_scale(s) + ";";
+        lk += "L:" + r.loras[i].name + "#" + r.loras[i].ident + "@" + fmt_scale(s) + ";";
     }
     for (const auto & [i, s] : p.cvecs) {
-        k += "C:" + r.cvecs[i].name + "#" + r.cvecs[i].ident + "@" + fmt_scale(s) + ";";
+        sk += "C:" + r.cvecs[i].name + "#" + r.cvecs[i].ident + "@" + fmt_scale(s) + ";";
     }
-    k += neuron_key(p);
-    p.execution_key = k;
-    p.kv_key = k + (p.cache_salt.empty() ? "" : "S:" + p.cache_salt + ";");
+    sk += neuron_key(p);
+    const std::string salt = p.cache_salt.empty() ? "" : "S:" + p.cache_salt + ";";
+    p.lora_key = lk;
+    p.steer_key = sk;
+    p.execution_key = lk + sk;
+    p.kv_key = p.execution_key + salt;
+    p.base_kv_key = lk + salt;
     p.head_key = p.head >= 0 ? r.heads[p.head].name : "";
+}
+
+// friend.cpp: which KV a request may read from and publish to the caches.
+//
+// A request's sequence holds positions [0, limit) computed under `key`. Without steer_from
+// that is the whole sequence under kv_key (limit = SIZE_MAX). With steer_from resolved to
+// F > 0, positions [0, F) are bit-identical to the unsteered profile's, so they are keyed
+// base_kv_key and may be shared with any request of that base profile; positions >= F
+// carry this request's dose and are never published: retained slots are truncated to F,
+// the prompt cache never stores a state that reaches past F, and other sequences only
+// share cells below F. A steered tail is therefore never reused, not even by a request
+// with the same dose -- doses change every turn in the workload this exists for, and a
+// rule with no exceptions is one that stays correct.
+struct kv_scope {
+    std::string key;
+    size_t limit = SIZE_MAX;
+    llama_pos steer_from = 0; // first steered position (0 = all, or no steering at all)
+    bool split() const { return limit != SIZE_MAX; }
+};
+
+inline kv_scope scope_for(const profile & p, size_t n_prompt) {
+    kv_scope sc;
+    sc.key = p.kv_key;
+    if (!p.steered() || !p.has_steer_from) {
+        return sc;
+    }
+    long long f = p.steer_from < 0 ? (long long) n_prompt + p.steer_from : (long long) p.steer_from;
+    f = std::max(0LL, std::min(f, (long long) n_prompt));
+    if (f == 0) {
+        return sc; // everything steered: an ordinary steered request
+    }
+    sc.key = p.base_kv_key;
+    sc.limit = (size_t) f;
+    sc.steer_from = (llama_pos) f;
+    return sc;
 }
 
 inline profile default_profile() {
@@ -405,6 +468,9 @@ inline bool parse_profile_impl(const char * spec, profile & out, std::string & e
                 return false;
             }
             out.neurons.push_back(n);
+        } else if (f[0] == "F" && f.size() == 2) {
+            out.has_steer_from = true;
+            out.steer_from = std::stoi(f[1]);
         } else if (f[0] == "H" && f.size() == 2) {
             const int i = find_by_name(r.heads, f[1]);
             if (i < 0) { err = "unknown head '" + f[1] + "'"; return false; }
@@ -455,28 +521,22 @@ inline std::vector<float> compose_cvec(const profile & p) {
     return data;
 }
 
-// Apply a profile to every context that runs on the registry's model (main, guidance,
-// MTP draft...). Contexts on *other* models (a separate draft model) must not be passed.
-// Must be called between decodes. Returns false if llama rejected something.
+// Apply a profile's context-wide parts (LoRA set, head) to every context that runs on the
+// registry's model (main, guidance, MTP draft...). Contexts on *other* models (a separate
+// draft model) must not be passed. Steering is NOT applied here: it is per sequence, see
+// bind_seq. Must be called between decodes. Returns false if llama rejected something.
 inline bool apply(const profile & p, const std::vector<llama_context *> & ctxs) {
     auto & r = reg();
     if (!r.model) {
         return true; // no GGUF model / pools never loaded
     }
 
-    // LoRA set and cvec composition; each applied per context only when it changed,
-    // since both force a scheduler re-reserve inside llama
-    std::string lora_key, cvec_key;
+    // LoRA set; applied per context only when it changed, since it forces a scheduler
+    // re-reserve inside llama
+    std::string lora_key;
     for (const auto & [i, s] : p.loras) {
         lora_key += r.loras[i].name + "#" + r.loras[i].ident + "@" + fmt_scale(s) + ";";
     }
-    for (const auto & [i, s] : p.cvecs) {
-        cvec_key += r.cvecs[i].name + "#" + r.cvecs[i].ident + "@" + fmt_scale(s) + ";";
-    }
-    cvec_key += neuron_key(p);
-
-    std::vector<float> cvec_data;
-    bool cvec_composed = false;
 
     for (llama_context * ctx : ctxs) {
         if (!ctx) {
@@ -497,25 +557,14 @@ inline bool apply(const profile & p, const std::vector<llama_context *> & ctxs) 
             r.applied_lora[ctx] = lora_key;
         }
 
+        // The context-wide control vector is never used any more (steering is per sequence);
+        // clear it if something else ever set it, so it can't add on top of bind_seq's.
         auto it_c = r.applied_cvec.find(ctx);
-        // contexts never touched start with no control vector, which equals the empty key
-        const std::string & have = it_c == r.applied_cvec.end() ? std::string() : it_c->second;
-        if (have != cvec_key) {
-            int32_t rc;
-            if (p.cvecs.empty() && p.neurons.empty()) {
-                rc = llama_set_adapter_cvec(ctx, nullptr, 0, r.n_embd, -1, -1);
-            } else {
-                if (!cvec_composed) {
-                    cvec_data = compose_cvec(p);
-                    cvec_composed = true;
-                }
-                rc = llama_set_adapter_cvec(ctx, cvec_data.data(), cvec_data.size(), r.n_embd, 1, r.n_layer);
-            }
-            if (rc != 0) {
-                fprintf(stderr, "friend: failed to apply control vectors '%s'\n", cvec_key.c_str());
+        if (it_c != r.applied_cvec.end() && !it_c->second.empty()) {
+            if (llama_set_adapter_cvec(ctx, nullptr, 0, r.n_embd, -1, -1) != 0) {
                 return false;
             }
-            r.applied_cvec[ctx] = cvec_key;
+            it_c->second.clear();
         }
     }
 
@@ -547,10 +596,45 @@ inline bool apply(const profile & p, const std::vector<llama_context *> & ctxs) 
     return true;
 }
 
+// friend.cpp: bind a profile's steering to one sequence of one context, from position
+// `from` on (0 = the whole sequence). A profile without steering removes the binding.
+// Bindings are tracked per (context, sequence), so rebinding the same steering is free;
+// a different dose is a ~n_layer * n_embd floats table write, no scheduler work.
+// Must be called between decodes, before the sequence's tokens are decoded.
+inline bool bind_seq(const profile & p, llama_context * ctx, llama_seq_id seq, llama_pos from) {
+    auto & r = reg();
+    if (!r.model || !ctx) {
+        return true;
+    }
+    const std::string key = p.steered() ? p.steer_key + "@" + std::to_string(from) : std::string();
+    auto & have = r.applied_seq[{ctx, seq}];
+    if (have == key) {
+        return true;
+    }
+    int32_t rc;
+    if (key.empty()) {
+        rc = llama_set_seq_cvec(ctx, seq, nullptr, 0, r.n_embd, 0);
+    } else {
+        const std::vector<float> data = compose_cvec(p);
+        rc = llama_set_seq_cvec(ctx, seq, data.data(), data.size(), r.n_embd, from);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "friend: failed to bind steering '%s' to sequence %d\n", p.steer_key.c_str(), (int) seq);
+        have = "?"; // unknown state: force a rebind next time
+        return false;
+    }
+    have = key;
+    return true;
+}
+
 // Forget per-context bookkeeping (call when a context is freed/recreated).
 inline void forget_context(const llama_context * ctx) {
     reg().applied_lora.erase(ctx);
     reg().applied_cvec.erase(ctx);
+    auto & seqs = reg().applied_seq;
+    for (auto it = seqs.begin(); it != seqs.end();) {
+        it = it->first.first == ctx ? seqs.erase(it) : std::next(it);
+    }
 }
 
 } // namespace friend_adapters

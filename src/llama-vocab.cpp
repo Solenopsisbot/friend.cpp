@@ -2697,14 +2697,32 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             escape_whitespaces = false;
             clean_spaces = true;
             if (tokenizer_pre.empty()) {
-                LLAMA_LOG_WARN("%s: missing pre-tokenizer type, using: 'default'\n", __func__);
-                LLAMA_LOG_WARN("%s:                                             \n", __func__);
-                LLAMA_LOG_WARN("%s: ************************************        \n", __func__);
-                LLAMA_LOG_WARN("%s: GENERATION QUALITY WILL BE DEGRADED!        \n", __func__);
-                LLAMA_LOG_WARN("%s: CONSIDER REGENERATING THE MODEL             \n", __func__);
-                LLAMA_LOG_WARN("%s: ************************************        \n", __func__);
-                LLAMA_LOG_WARN("%s:                                             \n", __func__);
-                pre_type = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
+                // friend.cpp: early Llama 3 GGUFs omit tokenizer.ggml.pre, which falls back to
+                // 'default' and splits contractions wrong. Detect the Llama 3 BPE vocab by its
+                // exact size and BOS/EOS markers and default to llama-bpe automatically.
+                const int tok_idx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_LIST).c_str());
+                const bool is_llama3_vocab =
+                    tok_idx != -1 &&
+                    gguf_get_kv_type(ctx, tok_idx) == GGUF_TYPE_ARRAY &&
+                    gguf_get_arr_type(ctx, tok_idx) == GGUF_TYPE_STRING &&
+                    gguf_get_arr_n(ctx, tok_idx) == 128256 &&
+                    strcmp(gguf_get_arr_str(ctx, tok_idx, 128000), "<|begin_of_text|>") == 0 &&
+                    strcmp(gguf_get_arr_str(ctx, tok_idx, 128001), "<|end_of_text|>") == 0;
+                if (is_llama3_vocab) {
+                    LLAMA_LOG_INFO("%s: missing pre-tokenizer type on Llama 3 vocab; defaulting to 'llama-bpe'\n", __func__);
+                    pre_type = LLAMA_VOCAB_PRE_TYPE_LLAMA3;
+                    ignore_merges = true;
+                    add_bos = true;
+                } else {
+                    LLAMA_LOG_WARN("%s: missing pre-tokenizer type, using: 'default'\n", __func__);
+                    LLAMA_LOG_WARN("%s:                                             \n", __func__);
+                    LLAMA_LOG_WARN("%s: ************************************        \n", __func__);
+                    LLAMA_LOG_WARN("%s: GENERATION QUALITY WILL BE DEGRADED!        \n", __func__);
+                    LLAMA_LOG_WARN("%s: CONSIDER REGENERATING THE MODEL             \n", __func__);
+                    LLAMA_LOG_WARN("%s: ************************************        \n", __func__);
+                    LLAMA_LOG_WARN("%s:                                             \n", __func__);
+                    pre_type = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
+                }
             } else if (tokenizer_pre == "flint") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_FLINT;
                 clean_spaces = false;

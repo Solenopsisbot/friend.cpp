@@ -520,6 +520,21 @@ extern "C"
         friend_steer_buf = gpttype_friend_build_steering(request_json ? request_json : "{}");
         return friend_steer_buf.c_str();
     }
+    // friend.cpp: these two may run on several HTTP threads at once in batching mode (and
+    // ctypes copies the result before the next call on the same thread), so the buffers are
+    // per thread
+    const char * friend_score(const char * request_json)
+    {
+        static thread_local std::string buf;
+        buf = gpttype_friend_score(request_json ? request_json : "{}");
+        return buf.c_str();
+    }
+    const char * friend_activations(const char * request_json)
+    {
+        static thread_local std::string buf;
+        buf = gpttype_friend_activations(request_json ? request_json : "{}");
+        return buf.c_str();
+    }
 
     int set_environment_variable(const char * identifier, const char * value)
     {

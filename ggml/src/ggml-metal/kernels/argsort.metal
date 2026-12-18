@@ -3,8 +3,11 @@
 constant bool FC_topk_moe_with_norm [[function_constant(FC_TOPK_MOE + 0)]];
 constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
 constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
+constant bool FC_topk_moe_sigmoid   [[function_constant(FC_TOPK_MOE + 3)]];
+constant bool FC_topk_moe_with_bias [[function_constant(FC_TOPK_MOE + 4)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
+constant bool FC_moe_reduce_with_scale_s  [[function_constant(FC_MOE_REDUCE + 1)]];
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -342,13 +345,16 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
-// fused SOFT_MAX + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
+// fused SOFT_MAX or SIGMOID (+ optional bias) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
 kernel void kernel_topk_moe_f32(
         constant   ggml_metal_kargs_topk_moe & args,
         device const char * src0,
         device       float * weights,
         device      int32_t * ids,
+        device const float * bias,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]]) {
     const int row = (int) tgpig.x;
@@ -366,81 +372,114 @@ kernel void kernel_topk_moe_f32(
     device      int32_t * ids_row   = ids + row * (args.nb1_ids / sizeof(int32_t));
 
     float wt[32];
+    float sel[32];
     float output_weights[32];
     FOR_UNROLL (int i = 0; i < 32; ++i) {
-        wt[i]            = -INFINITY;
+        wt[i]             = -INFINITY;
+        sel[i]            = -INFINITY;
         output_weights[i] = 0.0f;
     }
 
-    for (int i = lane; i < n_expert; i += 32) {
-        const float v = logits_row[i];
-        wt[i / 32] = isnan(v) ? -FLT_MAX : v;
-    }
+    if (FC_topk_moe_sigmoid) {
+        for (int i = lane; i < n_expert; i += 32) {
+            const float v = logits_row[i];
+            const float p = 1.0f / (1.0f + exp(-v));
+            // no-bias selection reads wt directly: keep NaN out of it like the other paths
+            wt[i / 32] = (!FC_topk_moe_with_bias && isnan(p)) ? -FLT_MAX : p;
+            if (FC_topk_moe_with_bias) {
+                const float s = p + bias[i];
+                sel[i / 32] = isnan(s) ? -FLT_MAX : s;
+            }
+        }
+    } else {
+        for (int i = lane; i < n_expert; i += 32) {
+            const float v = logits_row[i];
+            wt[i / 32] = isnan(v) ? -FLT_MAX : v;
+        }
 
-    // softmax over the expert logits
-    float max_val = -INFINITY;
-    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-        max_val = max(max_val, wt[i]);
-    }
-    max_val = simd_max(max_val);
+        // softmax over the expert logits
+        float max_val = -INFINITY;
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            max_val = max(max_val, wt[i]);
+        }
+        max_val = simd_max(max_val);
 
-    float sum_val = 0.0f;
-    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-        wt[i] = exp(wt[i] - max_val);
-        sum_val += wt[i];
-    }
-    sum_val = simd_sum(sum_val);
+        float sum_val = 0.0f;
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            wt[i] = exp(wt[i] - max_val);
+            sum_val += wt[i];
+        }
+        sum_val = simd_sum(sum_val);
 
-    const float inv_sum = 1.0f / sum_val;
-    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-        wt[i] *= inv_sum;
+        const float inv_sum = 1.0f / sum_val;
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            wt[i] *= inv_sum;
+            if (FC_topk_moe_with_bias) {
+                const int expert = lane + i * 32;
+                if (expert < n_expert) {
+                    const float s = wt[i] + bias[expert];
+                    sel[i] = isnan(s) ? -FLT_MAX : s;
+                }
+            }
+        }
     }
 
     float wt_sum = 0.0f;
 
     for (int k = 0; k < top_k; ++k) {
-        float best_val = -INFINITY;
+        float best_sel    = -INFINITY;
+        float best_wt     = 0.0f;
         int   best_expert = -1;
 
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const int expert = lane + i * 32;
-            if (expert < n_expert && (wt[i] > best_val || (wt[i] == best_val && expert < best_expert))) {
-                best_val    = wt[i];
+            const float sv   = FC_topk_moe_with_bias ? sel[i] : wt[i];
+            if (expert < n_expert && (sv > best_sel || (sv == best_sel && expert < best_expert))) {
+                best_sel    = sv;
+                best_wt     = wt[i];
                 best_expert = expert;
             }
         }
 
         FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
-            const float val    = simd_shuffle_xor(best_val, mask);
+            const float sv     = simd_shuffle_xor(best_sel, mask);
+            const float wv     = simd_shuffle_xor(best_wt, mask);
             const int   expert = simd_shuffle_xor(best_expert, mask);
-            if (val > best_val || (val == best_val && expert < best_expert)) {
-                best_val    = val;
+            if (sv > best_sel || (sv == best_sel && expert < best_expert)) {
+                best_sel    = sv;
+                best_wt     = wv;
                 best_expert = expert;
             }
         }
 
         if ((best_expert & 31) == lane) {
-            wt[best_expert / 32] = -INFINITY;
+            if (FC_topk_moe_with_bias) {
+                sel[best_expert / 32] = -INFINITY;
+            } else {
+                wt[best_expert / 32] = -INFINITY;
+            }
         }
 
         if ((k & 31) == lane) {
-            output_weights[k / 32] = best_val;
+            output_weights[k / 32] = best_wt;
         }
 
         if ((best_expert & 31) == lane) {
             ids_row[k] = best_expert;
-            if (FC_topk_moe_with_norm) {
-                wt_sum += best_val;
-            }
         }
     }
 
     if (FC_topk_moe_with_norm) {
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            const int idx = i * 32 + lane;
+            if (idx < top_k) {
+                wt_sum += output_weights[i];
+            }
+        }
         wt_sum = simd_sum(wt_sum);
         wt_sum = max(wt_sum, args.clamp);
-        const float inv = 1.0f / wt_sum;
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            output_weights[i] *= inv;
+            output_weights[i] = output_weights[i] / wt_sum;
         }
     }
 
@@ -451,14 +490,18 @@ kernel void kernel_topk_moe_f32(
         }
     }
 }
+#pragma clang fp reassociate(on)
+#pragma clang fp contract(on)
 
-// fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
+// fused MoE expert weighting + reduction: weighted = sum((experts[e] [* scale_s[e]]) * weights[e]).
 // The host guarantees all tensors are contiguous F32.
+#pragma clang fp contract(off)
 kernel void kernel_moe_reduce_f32(
         constant   ggml_metal_kargs_moe_reduce & args,
         device const float * experts,
         device const float * weights,
         device       float * dst,
+        device const float * scale_s,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -470,10 +513,128 @@ kernel void kernel_moe_reduce_f32(
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
 
-    const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
+    const int64_t base  = token * (int64_t) n_expert_used * args.ne00 + col;
+    const int64_t wbase = token * (int64_t) n_expert_used;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+        float v = experts[base + e * args.ne00];
+        if (FC_moe_reduce_with_scale_s) {
+            v = v * scale_s[wbase + e];
+        }
+        const float prod = v * weights[wbase + e];
+        sum = (e == 0) ? prod : (sum + prod);
     }
     dst[token * args.ne00 + col] = sum;
+}
+#pragma clang fp contract(on)
+
+// fused build_amax_src1_f16: per-row max|x| -> power-of-two scale_s -> x / scale_s.
+// One threadgroup per row (up to 8 simdgroups).
+kernel void kernel_amax_scale_f16_f32(
+        constant ggml_metal_kargs_amax_scale_f16 & args,
+        device const float * src,
+        device       float * scale_out,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int row = (int) tgpig.x;
+    if (row >= args.nrows) {
+        return;
+    }
+
+    device const float * src_row = src + (int64_t) row * args.ne00;
+    device       float * dst_row = dst + (int64_t) row * args.ne00;
+
+    float amax = 0.0f;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        amax = max(amax, fabs(src_row[i]));
+    }
+
+    amax = simd_max(amax);
+
+    threadgroup float sh_max[8];
+    if (tiisg == 0) {
+        sh_max[sgitg] = amax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float sh_scale;
+    if (tpitg.x == 0) {
+        const int nsg = (int) ((ntg.x + 31) / 32);
+        float m = sh_max[0];
+        for (int s = 1; s < nsg; ++s) {
+            m = max(m, sh_max[s]);
+        }
+        const float v = m > 0.0f ? ceil(log(m * args.scale0) * args.scale1) : -INFINITY;
+        const float e = exp(clamp(v, args.clamp_min, args.clamp_max) * args.scale2);
+        scale_out[row] = e;
+        sh_scale = e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float e = sh_scale;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        dst_row[i] = src_row[i] / e;
+    }
+}
+
+// fused SWIGLU + build_amax_src1_f16: swiglu(gate, up) -> per-row max|v| -> scale_s -> v / scale_s.
+kernel void kernel_swiglu_amax_scale_f16_f32(
+        constant ggml_metal_kargs_amax_scale_f16 & args,
+        device const float * src0,
+        device const float * src1,
+        device       float * scale_out,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int row = (int) tgpig.x;
+    if (row >= args.nrows) {
+        return;
+    }
+
+    device const float * g_row   = src0 + (int64_t) row * args.ne00;
+    device const float * u_row   = src1 + (int64_t) row * args.ne00;
+    device       float * dst_row = dst  + (int64_t) row * args.ne00;
+
+    float amax = 0.0f;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        const float x0 = g_row[i];
+        const float x1 = u_row[i];
+        const float v  = (x0 / (1.0f + exp(-x0))) * x1;
+        dst_row[i] = v;
+        amax = max(amax, fabs(v));
+    }
+
+    amax = simd_max(amax);
+
+    threadgroup float sh_max[8];
+    if (tiisg == 0) {
+        sh_max[sgitg] = amax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float sh_scale;
+    if (tpitg.x == 0) {
+        const int nsg = (int) ((ntg.x + 31) / 32);
+        float m = sh_max[0];
+        for (int s = 1; s < nsg; ++s) {
+            m = max(m, sh_max[s]);
+        }
+        const float v = m > 0.0f ? ceil(log(m * args.scale0) * args.scale1) : -INFINITY;
+        const float e = exp(clamp(v, args.clamp_min, args.clamp_max) * args.scale2);
+        scale_out[row] = e;
+        sh_scale = e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float e = sh_scale;
+    for (int i = (int) tpitg.x; i < args.ne00; i += (int) ntg.x) {
+        dst_row[i] = dst_row[i] / e;
+    }
 }

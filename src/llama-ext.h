@@ -309,3 +309,13 @@ LLAMA_API struct llama_adapter_head * llama_get_adapter_head(const struct llama_
 // (index into this pool; -1 = the model's base head). The transformer trunk runs once for the whole
 // batch and only the output projections fan out. The pool is copied; the heads must outlive their use.
 LLAMA_API void llama_set_adapter_head_pool(struct llama_context * ctx, const struct llama_adapter_head * const * heads, size_t n_heads);
+
+// friend.cpp: per-sequence steering. Bind a control-vector bias (layout as for
+// llama_set_adapter_cvec: n_embd floats per layer starting at layer 1) to one sequence;
+// it is added at the end of every layer, only for that sequence's tokens at positions
+// >= pos_from. Tokens of other sequences and earlier positions add exactly zero, so their
+// KV is bit-identical to unsteered KV. Sequences with different bindings decode together
+// in one batch. data == NULL removes the binding. Rebinding costs a table write, no
+// scheduler re-reserve. Call between decodes. Returns 0 on success.
+LLAMA_API int32_t llama_set_seq_cvec(struct llama_context * ctx, llama_seq_id seq_id,
+                                     const float * data, size_t len, int32_t n_embd, llama_pos pos_from);

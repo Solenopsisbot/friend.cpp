@@ -475,7 +475,9 @@ class generation_inputs(ctypes.Structure):
                 ("logprobs", ctypes.c_int),
                 ("prompt_logprobs", ctypes.c_int),
                 ("disaggregated_prefill", ctypes.c_bool),
-                ("friend_draft_max", ctypes.c_int)]
+                ("friend_draft_max", ctypes.c_int),
+                ("logit_ids", ctypes.c_char_p),
+                ("negative_prompt_full", ctypes.c_bool)]
 
 class generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -1160,6 +1162,10 @@ def init_library():
     handle.friend_cache_pin.restype = ctypes.c_bool
     handle.friend_build_steering.argtypes = [ctypes.c_char_p]
     handle.friend_build_steering.restype = ctypes.c_char_p
+    handle.friend_score.argtypes = [ctypes.c_char_p]
+    handle.friend_score.restype = ctypes.c_char_p
+    handle.friend_activations.argtypes = [ctypes.c_char_p]
+    handle.friend_activations.restype = ctypes.c_char_p
     handle.sd_load_model.argtypes = [sd_load_model_inputs]
     handle.sd_load_model.restype = ctypes.c_bool
     handle.sd_generate.argtypes = [sd_generation_inputs]
@@ -2578,6 +2584,30 @@ def _friend_neuron_doses(value):
         raise ValueError(f"too many neuron doses ({len(out)} > {FRIEND_NEURON_STEER_MAX})")
     return out
 
+def _friend_steer_from(value):
+    """friend.cpp: steer_from -> the token index the C++ side resolves against the prompt.
+
+    "completion" (alias "generation") is -1: steering starts at the last prompt token, so
+    every generated token is sampled from steered logits while the rest of the prompt stays
+    plain base-model KV that survives dose changes. An int >= 0 is an absolute prompt token
+    index; a negative int counts back from the end of the prompt (-1 == "completion").
+    "prompt" (or 0) steers everything, i.e. the same as leaving the field out."""
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("completion", "generation"):
+            return -1
+        if v in ("prompt", "all"):
+            return 0
+        try:
+            value = int(v)
+        except ValueError:
+            raise ValueError(f"steer_from must be \"completion\", \"prompt\" or a token index, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"steer_from must be \"completion\", \"prompt\" or a token index, not {value!r}")
+    if abs(value) > 1 << 30:
+        raise ValueError("steer_from is out of range")
+    return value
+
 def friend_adapter_profile_spec(genparams):
     """Request fields -> C++ profile spec (see friend/adapters.hpp). Raises ValueError."""
     parts = []
@@ -2596,6 +2626,9 @@ def friend_adapter_profile_spec(genparams):
     parts += [f"C {n} {w!r}" for n, w in _friend_weighted_names(steer, "cvec")]
     neurons = genparams.get("neurons", genparams.get("steer_neurons", None))
     parts += [f"N {l} {n} {d!r}" for l, n, d in _friend_neuron_doses(neurons)]
+    steer_from = genparams.get("steer_from", None)
+    if steer_from is not None:
+        parts.append(f"F {_friend_steer_from(steer_from)}")
     head = genparams.get("head", None)
     if head:
         if not isinstance(head, str) or head not in friend_adapter_pools["head"]:
@@ -2906,6 +2939,7 @@ def generate(genparams, stream_flag=False):
     inputs.memory = memory.encode("UTF-8")
     inputs.negative_prompt = negative_prompt.encode("UTF-8")
     inputs.guidance_scale = guidance_scale
+    inputs.negative_prompt_full = bool(genparams.get('negative_prompt_full', False)) # friend.cpp
 
     images = images[-images_max:]
     inputs.images_len = len(images)
@@ -2999,6 +3033,14 @@ def generate(genparams, stream_flag=False):
     # ngram/suffix draft length, zero disables drafting for this request.
     draft_budget = genparams.get("speculative_tokens", genparams.get("num_speculative_tokens", None))
     inputs.friend_draft_max = -1 if draft_budget is None else max(0, min(32, tryparseint(draft_budget, 0)))
+    # friend.cpp: probe tokens reported at every generated position (batch path only); shows
+    # up as completion_logprobs[i]["logit_ids"]. Capped at 64 ids to keep the JSON small.
+    probe_ids = genparams.get("logit_ids", None)
+    if isinstance(probe_ids, list) and probe_ids:
+        probe_ids = [int(t) for t in probe_ids[:64] if isinstance(t, int) and not isinstance(t, bool) and t >= 0]
+        inputs.logit_ids = ",".join(str(t) for t in probe_ids).encode("UTF-8")
+    else:
+        inputs.logit_ids = b""
     try:
         inputs.adapter_profile = friend_adapter_profile_spec(genparams).encode("UTF-8")
     except ValueError as e:
@@ -9405,6 +9447,48 @@ Change Mode<br>
                 if result.get("ok"):
                     friend_adapter_pools["cvec"][result["name"]] = result.get("path") or "<memory>"
                 response_body = json.dumps(result).encode()
+            elif clean_path.endswith(('/api/extra/score', '/api/extra/activations')):
+                # friend.cpp: continuation scoring and residual-stream readout (see FRIEND.md).
+                # Both take the usual adapter fields (lora/steer/neurons/steer_from/cache_salt),
+                # turned into the same native profile spec a generate request would carry.
+                status = 200
+                try:
+                    tmp = json.loads(body) if body else {}
+                    if not isinstance(tmp, dict):
+                        raise ValueError("request body must be a JSON object")
+                    adapter_err = friend_adapter_request_error(tmp)
+                    if adapter_err:
+                        raise ValueError(adapter_err)
+                    tmp["adapter_profile"] = friend_adapter_profile_spec(tmp)
+                    native_body = json.dumps(tmp).encode("UTF-8")
+                except (ValueError, TypeError) as exc:
+                    native_body = None
+                    result = {"error": str(exc)}
+                if native_body is not None:
+                    if clean_path.endswith('/score'):
+                        # In batch mode scoring is admitted by the batch worker like any other
+                        # request (it prefills the prompt into a slot and shares that slot's KV
+                        # with scratch sequences), so it must not hold the generation lock:
+                        # release it and count as a batched runner, exactly like text gen does.
+                        # Otherwise it runs on the single-sequence context and needs the lock.
+                        if continuous_batching_python_eligible(tmp, 2):
+                            modelbusy.release()
+                            is_batchable_req = True
+                            with batched_cond:
+                                batched_request_runner_count += 1
+                        result = json.loads((handle.friend_score(native_body) or b"{}").decode("UTF-8", "ignore"))
+                    else:
+                        # activations run in a private side context, but building it allocates a
+                        # compute graph on the same device: keep it serialized behind modelbusy
+                        result = json.loads((handle.friend_activations(native_body) or b"{}").decode("UTF-8", "ignore"))
+                if "error" in result:
+                    status = 400
+                response_body = json.dumps(result).encode()
+                self.send_response(status)
+                self.send_header('content-length', str(len(response_body)))
+                self.end_headers(content_type='application/json')
+                self.wfile.write(response_body)
+                return
             elif clean_path.endswith(('/api/extra/cache/clear', '/api/extra/cache/pin')):
                 # friend.cpp: prompt cache management
                 if not self.secure_endpoint():
@@ -10134,7 +10218,8 @@ Change Mode<br>
                     return
 
         finally:
-            time.sleep(0.05)
+            if not is_batchable_req:
+                time.sleep(0.05)
             with batched_cond:
                 global_memory["last_active_timestamp"] = datetime.now()
                 global_memory["active_requests"] -= 1

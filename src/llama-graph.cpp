@@ -158,6 +158,54 @@ ggml_tensor * llm_graph_input_head_masks::mask(int32_t head_id) const {
     return masks.at(head_id + 1);
 }
 
+// friend.cpp: per-sequence steering
+llm_graph_input_seq_cvec::llm_graph_input_seq_cvec(const llama_seq_cvec * sc_, int64_t n_tokens, int64_t n_outputs, ggml_context * ctx)
+    : sc(sc_) {
+    ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    ggml_set_name(ids, "seq_cvec_ids");
+    ggml_set_input(ids);
+    if (n_outputs == n_tokens) {
+        ids_out = ids;
+    } else {
+        ids_out = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_outputs, 1));
+        ggml_set_name(ids_out, "seq_cvec_ids_out");
+        ggml_set_input(ids_out);
+    }
+}
+
+void llm_graph_input_seq_cvec::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+    std::vector<int32_t> row(n_tokens);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        // a token shared by several sequences takes the first one's steering; the serving
+        // layer never shares a token between sequences that are steered differently
+        const llama_seq_id s = ubatch->n_seq_id[i] > 0 ? ubatch->seq_id[i][0] : -1;
+        row[i] = sc->row_for(s, ubatch->pos[i]);
+    }
+    // an arch that never calls build_cvec leaves these out of the graph, unallocated
+    if (ids->buffer) {
+        ggml_backend_tensor_set(ids, row.data(), 0, n_tokens*sizeof(int32_t));
+    }
+    if (ids_out != ids && ids_out->buffer) {
+        // output rows in ubatch order, which is the order inp_out_ids selects them in
+        std::vector<int32_t> out;
+        out.reserve(ids_out->ne[0]);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            if (!ubatch->output || ubatch->output[i]) {
+                out.push_back(row[i]);
+            }
+        }
+        out.resize(ids_out->ne[0], 0);
+        ggml_backend_tensor_set(ids_out, out.data(), 0, out.size()*sizeof(int32_t));
+    }
+}
+
+bool llm_graph_input_seq_cvec::can_reuse(const llm_graph_params & params) {
+    return params.seq_cvec == sc &&
+           ids->ne[0] == (int64_t) params.ubatch.n_tokens &&
+           (ids_out == ids ? params.n_outputs == params.ubatch.n_tokens : ids_out->ne[0] == std::max<int64_t>(params.n_outputs, 1));
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1612,6 +1660,14 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
             head_masks = static_cast<llm_graph_input_head_masks *>(res->add_input(
                 std::make_unique<llm_graph_input_head_masks>(*head_pool, (int32_t) n_outputs, ctx0)));
         }
+
+        // friend.cpp: per-sequence steering. Added whenever the context has ever bound a
+        // sequence, so graph topology doesn't flip with each batch's contents.
+        seq_cvec = params.seq_cvec;
+        if (seq_cvec) {
+            seq_cvec_ids = static_cast<llm_graph_input_seq_cvec *>(res->add_input(
+                std::make_unique<llm_graph_input_seq_cvec>(seq_cvec, n_tokens, n_outputs, ctx0)));
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1691,7 +1747,30 @@ ggml_tensor * llm_graph_context::build_lm_head(const llama_model & model, ggml_t
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+    cur = cvec->apply_to(ctx0, cur, il);
+
+    // friend.cpp: per-sequence steering -- gather each row's bias column and add it.
+    // Unsteered rows gather column 0 (zeros), which leaves them bit-identical.
+    ggml_tensor * table = seq_cvec_ids ? seq_cvec->tensor_for(il) : nullptr;
+    if (table) {
+        // the last layer of most archs has already been cut down to the output rows
+        const int64_t n_rows = ggml_nelements(cur) / table->ne[0];
+        if (n_rows == 0) {
+            return cur; // a decode with no output rows has nothing left at the last layer
+        }
+        ggml_tensor * ids = n_rows == seq_cvec_ids->ids->ne[0] ? seq_cvec_ids->ids
+                          : n_rows == seq_cvec_ids->ids_out->ne[0] ? seq_cvec_ids->ids_out : nullptr;
+        if (ids && cur->ne[0] == table->ne[0]) {
+            ggml_tensor * bias = ggml_get_rows(ctx0, table, ids); // [n_embd, n_rows]
+            if (ggml_n_dims(cur) > 2) {
+                bias = ggml_reshape(ctx0, bias, cur); // e.g. [n_embd, n_seq_tokens, n_seqs]: same row order
+            }
+            cur = ggml_add(ctx0, cur, bias);
+        } else {
+            GGML_ABORT("per-sequence steering: layer %d output shape does not match the batch", il);
+        }
+    }
+    return cur;
 }
 
 // friend.cpp: keep the inputs of the fused activation -> Hadamard chain alive until the
